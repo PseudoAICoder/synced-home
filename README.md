@@ -8,9 +8,7 @@ Copy and paste this instruction to your agent:
 Set up my homedir sync according to https://github.com/PseudoAICoder/synced-home/blob/main/SKILL.md
 ```
 
-[![Watch the 55-second explainer](demo/poster.png)](https://github.com/PseudoAICoder/synced-home/raw/main/demo/how-it-works.mp4)
-
-*Click the picture to watch the 55-second explainer ([`demo/how-it-works.mp4`](demo/how-it-works.mp4)).*
+https://github.com/user-attachments/assets/59e9a173-dd76-4f74-8d3a-531ce4db6f0a
 
 An agent skill (for Claude Code and other agents that read `SKILL.md`) that
 keeps your configuration files (shell, git, editor, terminal, SSH config, AI
