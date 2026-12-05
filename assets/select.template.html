@@ -1,0 +1,1114 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Choose what to sync</title>
+<style>
+/* Layout idea: one calm reading column; summary first, then grouped rows with a three-way choice on the right (below the text on a phone). */
+:root {
+  --bg: #f4f5f8;
+  --surface: #ffffff;
+  --surface-2: #eceef3;
+  --text: #1b1e27;
+  --muted: #596073;
+  --line: #d9dce5;
+  --focus: #1b6ac9;
+  --link: #17703f;      --link-bg: #e2f3e9;   --link-line: #8fcba8;
+  --copy: #8a5300;      --copy-bg: #fff0d1;   --copy-line: #e7bd6b;
+  --backup: #6540b8;    --backup-bg: #eee8fb;
+  --icloud: #1a64bf;    --icloud-bg: #e3eefb; --icloud-line: #9cc2ee;
+  --alias: #0b6f73;     --alias-bg: #dcf2f2;  --alias-line: #86cbcc;
+  --warn: #b0251c;      --warn-bg: #fdebe9;   --warn-line: #eca9a3;
+  --shadow: 0 1px 2px rgba(20, 24, 40, .06), 0 4px 16px rgba(20, 24, 40, .05);
+  --font: -apple-system, "SF Pro Text", system-ui, "Segoe UI", sans-serif;
+  --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #12141a;
+    --surface: #1b1e27;
+    --surface-2: #252935;
+    --text: #e9ebf1;
+    --muted: #a0a7b8;
+    --line: #313644;
+    --focus: #6ab0ff;
+    --link: #6fd49b;    --link-bg: #15301f;   --link-line: #2f6a47;
+    --copy: #f1bb5a;    --copy-bg: #33260c;   --copy-line: #7a5a1c;
+    --backup: #b9a0f6;  --backup-bg: #272046;
+    --icloud: #78b6ff;  --icloud-bg: #14283f; --icloud-line: #2f5f98;
+    --alias: #61d2d4;     --alias-bg: #0f2e30;  --alias-line: #2b6d70;
+    --warn: #ff9189;    --warn-bg: #3a1a19;   --warn-line: #7d3a36;
+    --shadow: 0 1px 2px rgba(0, 0, 0, .4), 0 4px 16px rgba(0, 0, 0, .25);
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #12141a;
+  --surface: #1b1e27;
+  --surface-2: #252935;
+  --text: #e9ebf1;
+  --muted: #a0a7b8;
+  --line: #313644;
+  --focus: #6ab0ff;
+  --link: #6fd49b;    --link-bg: #15301f;   --link-line: #2f6a47;
+  --copy: #f1bb5a;    --copy-bg: #33260c;   --copy-line: #7a5a1c;
+  --backup: #b9a0f6;  --backup-bg: #272046;
+  --icloud: #78b6ff;  --icloud-bg: #14283f; --icloud-line: #2f5f98;
+  --alias: #61d2d4;     --alias-bg: #0f2e30;  --alias-line: #2b6d70;
+  --warn: #ff9189;    --warn-bg: #3a1a19;   --warn-line: #7d3a36;
+  --shadow: 0 1px 2px rgba(0, 0, 0, .4), 0 4px 16px rgba(0, 0, 0, .25);
+  color-scheme: dark;
+}
+
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font: 16px/1.5 var(--font);
+  -webkit-font-smoothing: antialiased;
+}
+code, .mono { font-family: var(--mono); font-size: .88em; }
+h1, h2, h3 { text-wrap: balance; margin: 0; line-height: 1.2; }
+p { margin: 0; }
+button, input, select, textarea { font: inherit; color: inherit; }
+:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+[hidden] { display: none !important; }
+
+.wrap { max-width: 920px; margin: 0 auto; padding: 32px 20px 0; }
+.stack { display: flex; flex-direction: column; gap: 24px; }
+
+/* header */
+.top h1 { font-size: 2rem; letter-spacing: -.02em; font-weight: 700; }
+.top .lead { margin-top: 12px; color: var(--muted); max-width: 62ch; font-size: 1.0625rem; }
+.facts {
+  margin: 20px 0 0; padding: 0; display: grid; gap: 1px;
+  grid-template-columns: repeat(3, 1fr);
+  background: var(--line); border: 1px solid var(--line); border-radius: 12px; overflow: hidden;
+}
+.facts > div { background: var(--surface); padding: 12px 16px; min-width: 0; }
+.facts dt { font-size: .75rem; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); font-weight: 600; }
+.facts dd { margin: 4px 0 0; overflow-wrap: anywhere; }
+.facts .sub { display: block; color: var(--muted); font-size: .875rem; margin-top: 2px; }
+.pill {
+  display: inline-flex; align-items: center; gap: 6px; font-size: .8125rem; font-weight: 600;
+  padding: 2px 10px; border-radius: 999px; border: 1px solid transparent; white-space: nowrap;
+}
+.pill.icloud { background: var(--icloud-bg); color: var(--icloud); border-color: var(--icloud-line); }
+.pill.none { background: var(--warn-bg); color: var(--warn); border-color: var(--warn-line); }
+.callout {
+  display: flex; gap: 12px; padding: 14px 16px; border-radius: 12px; border: 1px solid var(--warn-line);
+  background: var(--warn-bg); color: var(--text);
+}
+.callout svg { flex: none; width: 20px; height: 20px; margin-top: 2px; color: var(--warn); }
+.callout b { color: var(--warn); }
+.callout.info { border-color: var(--icloud-line); background: var(--icloud-bg); }
+.callout.info svg, .callout.info b { color: var(--icloud); }
+
+/* explainer */
+.explain { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; }
+.card {
+  background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px;
+  box-shadow: var(--shadow);
+}
+.card h2 { font-size: 1rem; display: flex; align-items: center; gap: 8px; }
+.card p { margin-top: 6px; color: var(--muted); font-size: .9375rem; }
+.card .dot { width: 10px; height: 10px; border-radius: 50%; flex: none; }
+.card.link { border-top: 3px solid var(--link); }
+.card.copy { border-top: 3px solid var(--copy); }
+.card.skip { border-top: 3px solid var(--line); }
+.card.alias { border-top: 3px solid var(--alias); }
+.card.alias .dot { background: var(--alias); }
+.card.link .dot { background: var(--link); } .card.copy .dot { background: var(--copy); } .card.skip .dot { background: var(--muted); }
+.secret-note { font-size: .9375rem; color: var(--muted); display: flex; gap: 8px; align-items: baseline; }
+.secret-note .badge { flex: none; }
+
+/* tools */
+.tools { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; }
+.search { flex: 1 1 240px; position: relative; }
+.search input {
+  width: 100%; padding: 9px 12px 9px 36px; border-radius: 10px; border: 1px solid var(--line);
+  background: var(--surface);
+}
+.search svg { position: absolute; left: 11px; top: 50%; width: 16px; height: 16px; transform: translateY(-50%); color: var(--muted); }
+.chips { display: flex; gap: 6px; flex-wrap: wrap; }
+.chip, .btn {
+  border: 1px solid var(--line); background: var(--surface); border-radius: 999px; padding: 6px 14px;
+  cursor: pointer; font-size: .9375rem; line-height: 1.3;
+}
+.chip:hover, .btn:hover { background: var(--surface-2); }
+.chip[aria-pressed="true"] { background: var(--text); color: var(--bg); border-color: var(--text); }
+.btn.quiet { border-radius: 8px; padding: 4px 10px; font-size: .875rem; color: var(--muted); }
+.btn.quiet:hover { color: var(--text); }
+.hint { color: var(--muted); font-size: .875rem; }
+
+/* groups and rows */
+.group { background: var(--surface); border: 1px solid var(--line); border-radius: 14px; box-shadow: var(--shadow); overflow: hidden; }
+.group > summary {
+  list-style: none; cursor: pointer; display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap;
+  padding: 14px 18px; user-select: none;
+}
+.group > summary::-webkit-details-marker { display: none; }
+.group > summary::before {
+  content: ""; width: 8px; height: 8px; border-right: 2px solid var(--muted); border-bottom: 2px solid var(--muted);
+  transform: rotate(-45deg); transition: transform .15s; flex: none; align-self: center; margin-right: 2px;
+}
+.group[open] > summary::before { transform: rotate(45deg); }
+.group h2 { font-size: 1.0625rem; }
+.gcount { color: var(--muted); font-size: .875rem; font-variant-numeric: tabular-nums; }
+.rows { list-style: none; margin: 0; padding: 0; border-top: 1px solid var(--line); }
+.row {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px 20px; padding: 14px 18px 14px 15px;
+  border-left: 3px solid transparent; border-bottom: 1px solid var(--line);
+}
+.row:last-child { border-bottom: 0; }
+.row.m-link { border-left-color: var(--link); }
+.row.m-copy { border-left-color: var(--copy); }
+.row.m-alias { border-left-color: var(--alias); }
+.row.m-undecided { border-left-color: var(--icloud); background: color-mix(in srgb, var(--icloud-bg) 40%, transparent); }
+.row.risk { border-left-color: var(--warn); background: color-mix(in srgb, var(--warn-bg) 45%, transparent); }
+.row.flash { animation: flash 1.4s ease-out; }
+@keyframes flash { from { background: var(--icloud-bg); } to { background: transparent; } }
+.title { display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: baseline; }
+.name { font-weight: 600; }
+.row.m-skip .name { color: var(--muted); }
+.path { color: var(--muted); overflow-wrap: anywhere; }
+.size { color: var(--muted); font-size: .8125rem; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.reason { color: var(--muted); font-size: .9375rem; margin-top: 2px; }
+.warn { color: var(--warn); font-size: .9rem; margin-top: 4px; display: flex; gap: 6px; }
+.warn svg { flex: none; width: 16px; height: 16px; margin-top: 3px; }
+.badge {
+  display: inline-block; font-size: .6875rem; font-weight: 700; letter-spacing: .05em; text-transform: uppercase;
+  padding: 1px 7px; border-radius: 6px; line-height: 1.5; border: 1px solid transparent; white-space: nowrap;
+}
+.badge.secret { background: var(--warn-bg); color: var(--warn); border-color: var(--warn-line); }
+.badge.custom { background: var(--icloud-bg); color: var(--icloud); border-color: var(--icloud-line); }
+.badge.before { background: var(--backup-bg); color: var(--backup); border-color: var(--line); }
+.pill.neutral { background: var(--surface-2); color: var(--muted); border-color: var(--line); }
+#icloud-note { display: flex; flex-direction: column; gap: 12px; }
+#icloud-note:empty { display: none; }
+.callout details { margin-top: 6px; }
+.callout summary { cursor: pointer; color: var(--icloud); }
+.callout ul { margin: 6px 0 0; padding-left: 20px; }
+.badge.pending {background: var(--icloud-bg); color: var(--icloud); border-color: var(--icloud-line); }
+.badge.tracked-alias { background: var(--alias-bg); color: var(--alias); border-color: var(--alias-line); }
+.badge.tracked-link { background: var(--link-bg); color: var(--link); border-color: var(--link-line); }
+.badge.tracked-copy { background: var(--copy-bg); color: var(--copy); border-color: var(--copy-line); }
+.consequence {
+  margin-top: 8px; padding: 8px 12px; border-radius: 8px; background: var(--warn-bg); border: 1px solid var(--warn-line);
+  font-size: .9rem; color: var(--text);
+}
+.consequence b { color: var(--warn); }
+.ctl { display: flex; flex-direction: column; align-items: stretch; gap: 6px; width: 252px; }
+.seg { display: flex; border: 1px solid var(--line); border-radius: 10px; background: var(--surface-2); padding: 2px; gap: 2px; position: relative; }
+.seg input { position: absolute; opacity: 0; width: 1px; height: 1px; pointer-events: none; }
+.seg label {
+  flex: 1 1 0; text-align: center; padding: 6px 4px; border-radius: 8px; cursor: pointer; font-size: .9rem; color: var(--muted);
+  border: 1px solid transparent; white-space: nowrap; user-select: none;
+}
+.seg label:hover { color: var(--text); }
+.seg label.sug { border: 1px dashed var(--icloud); color: var(--text); }
+.seg label.sug::after { content: ' (suggested)'; font-size: .75rem; color: var(--muted); }
+.seg input:checked + label.l-link { background: var(--link-bg); color: var(--link); border-color: var(--link-line); font-weight: 600; }
+.seg input:checked + label.l-copy { background: var(--copy-bg); color: var(--copy); border-color: var(--copy-line); font-weight: 600; }
+.seg input:checked + label.l-alias { background: var(--alias-bg); color: var(--alias); border-color: var(--alias-line); font-weight: 600; }
+.seg input:checked + label.l-skip { background: var(--surface); color: var(--text); border-color: var(--line); font-weight: 600; }
+.seg input:focus-visible + label { outline: 2px solid var(--focus); outline-offset: 1px; }
+.sides { grid-column: 1 / -1; display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.side { border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; background: var(--surface); font-size: .9rem; color: var(--muted); }
+.sides.one { grid-template-columns: 1fr; }
+.side b { display: block; color: var(--text); font-size: .875rem; margin-bottom: 2px; }
+.side.s-link b { color: var(--link); } .side.s-copy b { color: var(--copy); }
+.side.on.s-link { border-color: var(--link-line); background: var(--link-bg); color: var(--text); }
+.side.on.s-copy { border-color: var(--copy-line); background: var(--copy-bg); color: var(--text); }
+.aliasline { color: var(--alias); font-size: .9rem; margin-top: 2px; }
+.ctl .row2 { display: flex; justify-content: space-between; gap: 8px; align-items: center; min-height: 24px; }
+.sugg { color: var(--muted); font-size: .8125rem; }
+.linkbtn { background: none; border: 0; padding: 2px 0; color: var(--icloud); cursor: pointer; font-size: .875rem; text-decoration: underline; text-underline-offset: 2px; }
+.linkbtn.danger { color: var(--warn); }
+.tracked-state { display: flex; flex-direction: column; gap: 4px; align-items: flex-end; text-align: right; }
+.note { grid-column: 1 / -1; }
+.note label { display: block; font-size: .8125rem; color: var(--muted); margin-bottom: 4px; }
+textarea, .field {
+  width: 100%; border-radius: 10px; border: 1px solid var(--line); background: var(--surface); padding: 9px 12px;
+}
+textarea { resize: vertical; min-height: 64px; }
+.nomatch { padding: 24px; text-align: center; color: var(--muted); }
+
+/* custom + options + handback */
+.panel { background: var(--surface); border: 1px solid var(--line); border-radius: 14px; padding: 18px; box-shadow: var(--shadow); }
+.panel h2 { font-size: 1.0625rem; }
+.panel .sub { color: var(--muted); font-size: .9375rem; margin-top: 4px; max-width: 64ch; }
+.addform { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; align-items: stretch; }
+.addform .field { flex: 1 1 260px; width: auto; font-family: var(--mono); font-size: .9rem; }
+.addform .field.target { flex-basis: 220px; }
+.addform select { border: 1px solid var(--line); border-radius: 10px; background: var(--surface); padding: 8px 10px; }
+.primary {
+  border: 1px solid transparent; background: var(--text); color: var(--bg); border-radius: 10px; padding: 9px 18px; cursor: pointer; font-weight: 600;
+}
+.primary:hover { opacity: .88; }
+.msg { margin-top: 8px; font-size: .9rem; min-height: 1.3em; }
+.msg.err { color: var(--warn); }
+.msg.ok { color: var(--link); }
+.opt { display: flex; gap: 12px; align-items: flex-start; padding: 12px 0; border-top: 1px solid var(--line); }
+.opt:first-of-type { border-top: 0; padding-top: 4px; }
+.opt input { width: 20px; height: 20px; margin: 2px 0 0; flex: none; accent-color: var(--link); }
+.opt label { cursor: pointer; }
+.opt .t { font-weight: 600; }
+.opt .d { color: var(--muted); font-size: .9375rem; }
+
+.handback { border-color: var(--link-line); }
+.handback h2 { font-size: 1.25rem; }
+.copyrow { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin-top: 14px; }
+.bigbtn {
+  border: 0; border-radius: 12px; padding: 14px 28px; font-size: 1.0625rem; font-weight: 700; cursor: pointer;
+  background: var(--link); color: var(--surface);
+}
+.bigbtn:hover { filter: brightness(1.08); }
+.copystate { font-size: .9375rem; font-weight: 600; min-height: 1.4em; flex: 1 1 240px; }
+.copystate.ok { color: var(--link); }
+.copystate.err { color: var(--warn); }
+.out {
+  margin-top: 14px; font-family: var(--mono); font-size: .8125rem; line-height: 1.45; min-height: 140px;
+  background: var(--surface-2); border-color: var(--line); resize: vertical; white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.next { margin-top: 10px; color: var(--muted); font-size: .9375rem; }
+
+/* sticky summary */
+.bar {
+  position: sticky; bottom: 0; z-index: 5; margin: 32px -20px 0; padding: 10px 20px calc(10px + env(safe-area-inset-bottom));
+  background: color-mix(in srgb, var(--surface) 94%, transparent); border-top: 1px solid var(--line);
+  box-shadow: 0 -4px 20px rgba(20, 24, 40, .06);
+}
+.bar-in { max-width: 920px; margin: 0 auto; display: flex; gap: 8px 20px; flex-wrap: wrap; align-items: center; justify-content: space-between; }
+.sum { display: flex; flex-wrap: wrap; gap: 4px 14px; flex: 1 1 auto; font-variant-numeric: tabular-nums; font-size: .9375rem; }
+.sum span { white-space: nowrap; }
+.sum b { font-weight: 700; }
+.sum .u b { color: var(--icloud); } .sum .a b { color: var(--alias); } .sum .l b { color: var(--link); } .sum .c b { color: var(--copy); } .sum .s b { color: var(--warn); }
+.bar .primary { padding: 7px 16px; }
+
+.nodata { max-width: 560px; margin: 12vh auto 0; text-align: center; }
+.nodata h1 { font-size: 1.5rem; }
+.nodata p { margin-top: 10px; color: var(--muted); }
+
+@media (max-width: 760px) {
+  .wrap { padding: 20px 16px 0; }
+  .bar { margin-left: -16px; margin-right: -16px; padding-left: 16px; padding-right: 16px; }
+  .top h1 { font-size: 1.625rem; }
+  .facts { grid-template-columns: 1fr; }
+  .sides { grid-template-columns: 1fr; }
+  .row { grid-template-columns: 1fr; padding-right: 14px; }
+  .ctl { width: 100%; }
+  .tracked-state { align-items: flex-start; text-align: left; }
+  .group > summary { padding: 12px 14px; }
+    .bigbtn { width: 100%; }
+  .bar { padding-top: 8px; padding-bottom: calc(8px + env(safe-area-inset-bottom)); }
+  .bar-in { flex-wrap: nowrap; gap: 10px; }
+  .sum { font-size: .8125rem; gap: 2px 10px; }
+  .sum .extra { display: none; }
+  .bar .primary { flex: none; padding: 7px 12px; font-size: .875rem; }
+}
+@media (prefers-reduced-motion: reduce) {
+  * { animation: none !important; transition: none !important; }
+}
+</style>
+</head>
+<body>
+
+<div class="wrap" id="app" hidden>
+  <div class="stack">
+
+    <header class="top">
+      <h1>Choose what to sync</h1>
+      <p class="lead">Pick which of your settings files to keep in one synced folder, so every {mac} you use gets the same setup. Nothing on your computer changes until you send your choices back to the agent.</p>
+      <dl class="facts">
+        <div><dt>Home folder</dt><dd id="f-who"></dd></div>
+        <div><dt>Store folder</dt><dd id="f-store"></dd></div>
+        <div><dt>Synced by</dt><dd id="f-icloud"></dd></div>
+      </dl>
+    </header>
+
+    <div id="icloud-note"></div>
+
+    <section class="explain" aria-labelledby="explain-h">
+      <h2 id="explain-h" class="sr">Link, Copy, Alias or Don't sync</h2>
+      <div class="card link">
+        <h2><span class="dot"></span>Link</h2>
+        <p>One live file shared by all your {macs}. It follows you to every {mac}. If a program rewrites it, the link is repaired at the next sync.</p>
+      </div>
+      <div class="card copy">
+        <h2><span class="dot"></span>Copy</h2>
+        <p>Stays separate on each {mac}. Each {mac} keeps its own snapshot in the synced folder as a backup, and no {mac} changes another one's file.</p>
+      </div>
+      <div class="card alias">
+        <h2><span class="dot"></span>Alias</h2>
+        <p>A second name for a file you already sync, so two programs read the same file. Nothing extra is stored.</p>
+      </div>
+      <div class="card skip">
+        <h2><span class="dot"></span>Don't sync</h2>
+        <p>Stays on this {mac} only. Nothing is moved or copied.</p>
+      </div>
+    </section>
+    <p class="secret-note"><span class="badge secret">secret</span><span id="secret-text">A secret holds keys or tokens. Linking or copying it puts it in the synced folder and in the daily backups, which keep it for up to 90 days.</span></p>
+
+    <section aria-label="Find and filter">
+      <div class="tools">
+        <div class="search">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5L14 14" stroke-linecap="round"/></svg>
+          <label for="q" class="sr">Search files</label>
+          <input id="q" type="search" placeholder="Search by name, path or reason" autocomplete="off" spellcheck="false">
+        </div>
+        <div class="chips" role="group" aria-label="Show">
+          <button type="button" class="chip" data-filter="all" aria-pressed="true">All</button>
+          <button type="button" class="chip" data-filter="decide" aria-pressed="false" id="chip-decide">To decide</button>
+          <button type="button" class="chip" data-filter="chosen" aria-pressed="false">Chosen</button>
+          <button type="button" class="chip" data-filter="unchosen" aria-pressed="false">Not chosen</button>
+          <button type="button" class="chip" data-filter="secret" aria-pressed="false">Secrets</button>
+          <button type="button" class="chip" data-filter="before" aria-pressed="false" id="chip-before" hidden>From before</button>
+        </div>
+        <button type="button" class="btn" id="reset">Reset to recommended</button>
+      </div>
+      <p class="hint" id="draftnote" hidden></p>
+    </section>
+
+    <div id="groups" class="stack"></div>
+    <p class="nomatch" id="nomatch" hidden>Nothing matches. Clear the search or pick "All".</p>
+
+    <section class="panel" aria-labelledby="add-h">
+      <h2 id="add-h">Add a file the scan missed</h2>
+      <p class="sub">Type a path inside your home folder, such as <code>.config/mytool</code>. It joins the list above, marked "added by you". Choose Alias to make it a second name for another file; then type what it should point to (a path relative to its folder, such as <code>../.claude/CLAUDE.md</code>).</p>
+      <form class="addform" id="addform" autocomplete="off">
+        <label class="sr" for="custom-path">Path under your home folder</label>
+        <input class="field" id="custom-path" type="text" placeholder="~/.config/mytool" spellcheck="false" autocapitalize="off">
+        <label class="sr" for="custom-mode">How to sync it</label>
+        <select id="custom-mode"><option value="link">Link</option><option value="copy">Copy</option><option value="alias">Alias</option></select>
+        <label class="sr" for="custom-target">Link text for an alias</label>
+        <input class="field target" id="custom-target" type="text" placeholder="../.claude/CLAUDE.md" spellcheck="false" autocapitalize="off" hidden>
+        <button type="submit" class="primary">Add to list</button>
+      </form>
+      <p class="msg" id="addmsg" role="status" aria-live="polite"></p>
+    </section>
+
+    <section class="panel" aria-labelledby="opt-h">
+      <h2 id="opt-h">Options</h2>
+      <div class="opt" id="opt-brew-wrap">
+        <input type="checkbox" id="opt-brew" checked>
+        <label for="opt-brew"><span class="t">Keep a list of your Homebrew apps</span><br><span class="d">Saves a Brewfile snapshot for each {mac} in the folder, so a new {mac} can install the same apps and tools.</span></label>
+      </div>
+      <div class="opt" id="opt-agents-wrap" hidden>
+        <input type="checkbox" id="opt-agents" checked>
+        <label for="opt-agents"><span class="t">Tell coding agents about this setup</span><br><span class="d" id="opt-agents-d"></span></label>
+      </div>
+      <div class="opt">
+        <input type="checkbox" id="opt-hook" checked>
+        <label for="opt-hook"><span class="t">Run the sync from my terminal's startup file</span><br><span class="d">Adds a few lines that start a quiet background refresh and backup, at most every few hours, when you open a terminal. Without it nothing refreshes by itself.</span></label>
+      </div>
+    </section>
+
+    <section class="panel">
+      <h2 id="overall-h">Anything else the agent should know?</h2>
+      <textarea id="overall" aria-labelledby="overall-h" style="margin-top:10px" rows="3" placeholder="For example: I use two {macs}, the second one is a work laptop. Leave the work files out."></textarea>
+    </section>
+
+    <section class="panel handback" id="handback" aria-labelledby="hb-h">
+      <h2 id="hb-h">Send your choices to the agent</h2>
+      <p class="sub">Copy the selection, then paste it into the chat with the agent. It will set everything up from it.</p>
+      <div class="copyrow">
+        <button type="button" class="bigbtn" id="copybtn">Copy selection</button>
+        <p class="copystate" id="copystate" role="status" aria-live="polite"></p>
+      </div>
+      <label for="out" class="next">If copying is blocked, select the text below (it selects itself when you click it) and copy it by hand.</label>
+      <textarea id="out" class="out" readonly rows="6" spellcheck="false"></textarea>
+    </section>
+
+  </div>
+
+  <div class="bar" id="bar">
+    <div class="bar-in">
+      <div class="sum" id="sum" aria-live="polite"></div>
+      <button type="button" class="primary" id="tohand">Review and copy</button>
+    </div>
+  </div>
+</div>
+
+<main class="nodata" id="nodata" hidden>
+  <h1>No scan yet</h1>
+  <p>This page is a template. The agent fills it with a scan of your home folder and then shows it to you. If you opened the template file directly, there is nothing to choose from.</p>
+</main>
+
+<script type="application/json" id="homedir-data">
+__HOMEDIR_DATA__
+</script>
+
+<script>
+(function () {
+  'use strict';
+
+  var $ = function (id) { return document.getElementById(id); };
+  var SVG_INFO = '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="10" cy="10" r="7.5"/><path d="M10 9v5M10 6.2v.2" stroke-linecap="round"/></svg>';
+  var SVG_WARN ='<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M10 3 18 17H2z" stroke-linejoin="round"/><path d="M10 8v4M10 14.4v.2" stroke-linecap="round"/></svg>';
+
+  /* ---------- data ---------- */
+  var data = null;
+  try {
+    var raw = $('homedir-data').textContent.trim();
+    if (raw && raw.indexOf('__HOMEDIR_DATA__') === -1) data = JSON.parse(raw);
+  } catch (e) { data = null; }
+  if (!data || !Array.isArray(data.candidates)) {
+    $('nodata').hidden = false;
+    return;
+  }
+  $('app').hidden = false;
+
+  var store = data.store || {};
+  var os = data.os === 'linux' ? 'linux' : 'macos';
+  var MAC = os === 'linux' ? 'computer' : 'Mac', MACS = os === 'linux' ? 'computers' : 'Macs';
+  /* catalog texts say "Mac"; on Linux say "computer" */
+  function macWords(t) { return os === 'linux' ? String(t).replace(/\bMacs\b/g, 'computers').replace(/\bMac\b/g, 'computer') : t; }
+  var inIcloud = typeof store.in_icloud === 'boolean' ? store.in_icloud : store.icloud !== 'none';
+  var service = typeof store.service === 'string' ? store.service.trim() : (inIcloud ? 'iCloud Drive' : '');
+  if (inIcloud && !service) service = 'iCloud Drive';
+  var storePath = store.path || '~/Documents/homedir';
+  var features = data.features || {};
+  var agentsDoc = features.agents_doc && typeof features.agents_doc === 'object' ? features.agents_doc : null;
+  var interval = Number(data.interval_hours) || 6;
+  var draftKey = 'homedir-selection-draft:' + (data.user || '') + '@' + (data.host || '');
+  var MODE_WORD = { link: 'Link', copy: 'Copy', alias: 'Alias', skip: "Don't sync" };
+  var MODE_ORDER = ['link', 'copy', 'alias', 'skip'];
+
+  /* ---------- helpers ---------- */
+  function h(tag, attrs, kids) {
+    var n = document.createElement(tag);
+    if (attrs) for (var k in attrs) {
+      if (k === 'class') n.className = attrs[k];
+      else if (k === 'text') n.textContent = attrs[k];
+      else if (k === 'html') n.innerHTML = attrs[k];
+      else n.setAttribute(k, attrs[k]);
+    }
+    (kids || []).forEach(function (c) { if (c) n.appendChild(typeof c === 'string' ? document.createTextNode(c) : c); });
+    return n;
+  }
+  function fmtSize(b) {
+    b = Number(b) || 0;
+    if (b < 1000) return b + ' B';
+    if (b < 1e6) return (b / 1000).toFixed(b < 1e4 ? 1 : 0) + ' KB';
+    if (b < 1e9) return (b / 1e6).toFixed(b < 1e7 ? 1 : 0) + ' MB';
+    return (b / 1e9).toFixed(1) + ' GB';
+  }
+  function plural(n, one, many) { return n === 1 ? one : many; }
+  /* fixed text in the page says {mac} and {macs}; this fills in the word for the person's system */
+  function fillWords(root) {
+    var fix = function (s) { return s.replace(/\{macs\}/g, MACS).replace(/\{mac\}/g, MAC); };
+    var walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null);
+    var nodes = [], n;
+    while ((n = walker.nextNode())) if (n.nodeValue.indexOf('{mac') >= 0) nodes.push(n);
+    nodes.forEach(function (t) { t.nodeValue = fix(t.nodeValue); });
+    Array.prototype.forEach.call(root.querySelectorAll('[placeholder]'), function (el) { el.setAttribute('placeholder', fix(el.getAttribute('placeholder'))); });
+  }
+  function storeGet(k) { try { return window.localStorage.getItem(k); } catch (e) { return null; } }
+  function storeSet(k, v) { try { window.localStorage.setItem(k, v); } catch (e) { /* storage may be missing */ } }
+  function storeDel(k) { try { window.localStorage.removeItem(k); } catch (e) { /* ignore */ } }
+
+  /* ---------- header ---------- */
+  $('f-who').appendChild(document.createTextNode((data.user || 'you') + ' on ' + (data.host || 'this ' + MAC)));
+  if (data.shell) $('f-who').appendChild(h('span', { class: 'sub', text: 'Shell: ' + data.shell }));
+  $('f-store').appendChild(h('code', { text: storePath }));
+  if (store.exists) $('f-store').appendChild(h('span', { class: 'sub', text: 'Already exists; new choices are added to it.' }));
+  var ic = store.icloud;
+  if (service) {
+    $('f-icloud').appendChild(h('span', { class: 'pill icloud', text: 'Synced through ' + service }));
+    var icSub = inIcloud && ic === 'documents' ? 'Your Documents folder is kept in iCloud, so the store syncs to your other ' + MACS + '.'
+      : inIcloud && ic === 'drive' ? 'Your Documents folder is not in iCloud, so the store goes in iCloud Drive, in a folder named homedir.'
+      : inIcloud ? 'iCloud keeps this folder in step on your other ' + MACS + '.'
+      : service + ' keeps this folder in step on your other ' + MACS + '.';
+    $('f-icloud').appendChild(h('span', { class: 'sub', text: icSub }));
+  } else {
+    $('f-icloud').appendChild(h('span', { class: 'pill neutral', text: 'No sync service recognised' }));
+    $('f-icloud').appendChild(h('span', { class: 'sub', text: 'This page cannot tell what syncs this folder.' }));
+    var cn = h('div', { class: 'callout info', role: 'note' });
+    cn.innerHTML = SVG_INFO;
+    cn.appendChild(h('div', null, [
+      h('b', { text: 'No sync service recognised for this folder.' }),
+      h('p', { text: ' If a service does keep it in step on your other ' + MACS + ', all is well. If it is a plain local folder, you get links and daily backups on this ' + MAC + ' only, and nothing reaches your other ' + MACS + '. You can tell the agent to use a different folder before you go on.' })
+    ]));
+    $('icloud-note').appendChild(cn);
+  }
+  var sn = 'A secret holds keys or tokens. Linking or copying it puts it in the synced folder and in the daily backups, which keep it for up to 90 days. ';
+  if (inIcloud) sn += 'iCloud Drive is end-to-end encrypted only if you turned on Advanced Data Protection.';
+  else if (service) sn += 'The folder and its backups are as private as your ' + service + ' account. Check whether ' + service + ' offers end-to-end encryption.';
+  else sn += 'If a service syncs the folder, it is as private as that service\'s account: check whether it offers end-to-end encryption.';
+  $('secret-text').textContent = sn;
+  fillWords($('app'));
+  if (!features.brew) $('opt-brew-wrap').hidden = true;
+  if (agentsDoc) {
+    $('opt-agents-wrap').hidden = false;
+    var ex = Array.isArray(agentsDoc.existing) ? agentsDoc.existing : [];
+    if (agentsDoc.available !== false && !ex.length) {
+      $('opt-agents-d').textContent = 'Adds a few lines as ~/AGENTS.md, with ~/CLAUDE.md as a second name for it. Coding agents read those files on their own, so they learn that your config is synced and should be changed with care. The note points them to ~/README.homedir.md, the full description, which they open only when they need it.';
+    } else {
+      var names = ex.length ? ex.map(function (n) { return '~/' + n; }).join(' and ') : 'One of those files';
+      $('opt-agents-d').textContent = names + ' already ' + (ex.length > 1 ? 'exist' : 'exists') + ', so nothing is replaced. The agent will add a short section about this setup to it instead.';
+    }
+  }
+
+  /* ---------- items ---------- */
+  var GROUP_ORDER = ['Shell', 'Git', 'Editors', 'Terminal', 'AI agents', 'Cloud & DevOps', 'Languages & packages', 'SSH & security', 'Scripts', 'Other'];
+  var CUSTOM_GROUP = 'Added by you';
+  var PREV_GROUP = 'From your previous setup';
+  var items = [];
+  var seq = 0;
+
+  /* the mode an item starts in; null means "the person has not chosen yet" */
+  function startMode(it) {
+    if (it.tracked) return it.tracked;
+    if (it.prevBad) return null;       /* the old choice is not possible now: the person must pick again */
+    if (it.prevMode) return it.prevMode;  /* chosen before, so it counts as chosen */
+    if (it.decide) return null;
+    var r = it.recommend;
+    if ((r === 'link' || r === 'copy' || r === 'alias') && it.modes.indexOf(r) >= 0 && (r !== 'alias' || it.aliasTo)) return r;
+    return 'skip';
+  }
+  function makeItem(c, custom) {
+    var modes = Array.isArray(c.modes) && c.modes.length ? MODE_ORDER.filter(function (m) { return c.modes.indexOf(m) >= 0; }) : ['link', 'copy', 'skip'];
+    if (!modes.length) modes = ['skip'];
+    var it = {
+      id: ++seq, path: c.path, type: c.type || 'file', size: c.size || 0, group: c.group || 'Other',
+      name: c.name || c.path, recommend: c.recommend || 'skip', reason: macWords(c.reason || ''), secret: !!c.secret,
+      warn: macWords(c.warn || ''), tracked: c.tracked || '', custom: !!custom, decide: !!c.decide && !c.tracked, modes: modes,
+      aliasTo: c.alias_to || '', mode: 'skip', comment: '', open: false, ui: {},
+      previous: '', prevMode: '', prevBad: '', prevWhy: ''
+    };
+    var pv = !custom && !it.tracked && (c.previous === 'link' || c.previous === 'copy' || c.previous === 'alias') ? c.previous : '';
+    if (pv) {
+      it.previous = pv;
+      var why = typeof c.previous_why === 'string' ? c.previous_why.trim() : '';
+      if (!why && it.modes.indexOf(pv) < 0) why = 'That choice is not offered for this item any more.';
+      if (!why && pv === 'alias' && !it.aliasTo) why = 'It has no link text any more.';
+      if (why) { it.prevBad = true; it.prevWhy = why; it.decide = true; }
+      else it.prevMode = pv;
+    }
+    it.mode = startMode(it);
+    return it;
+  }
+  data.candidates.forEach(function (c) { items.push(makeItem(c, false)); });
+
+  var filter = 'all', query = '';
+
+  /* ---------- rows ---------- */
+  function buildRow(it) {
+    var row = h('li', { class: 'row', 'data-id': it.id });
+    var title = h('div', { class: 'title' }, [h('span', { class: 'name', text: it.name })]);
+    if (it.secret) title.appendChild(h('span', { class: 'badge secret', text: 'secret' }));
+    if (it.custom) title.appendChild(h('span', { class: 'badge custom', text: 'added by you' }));
+    if (it.previous) title.appendChild(h('span', { class: 'badge before', text: 'Before: ' + MODE_WORD[it.previous], title: 'The choice in your previous setup' }));
+    it.ui.pend = h('span',{ class: 'badge pending', text: 'your choice', hidden: '' });
+    title.appendChild(it.ui.pend);
+    if (it.type === 'dir') title.appendChild(h('span', { class: 'size', text: 'folder' }));
+    if (!it.custom) title.appendChild(h('span', { class: 'size', text: fmtSize(it.size) }));
+    var main = h('div', { class: 'main' }, [title, h('code', { class: 'path', text: '~/' + it.path })]);
+    if (it.reason) main.appendChild(h('p', { class: 'reason', text: it.reason }));
+    if (it.aliasTo && it.modes.indexOf('alias') >= 0) {
+      main.appendChild(h('p', { class: 'aliasline' }, ['As an alias it becomes a second name for ', h('code', { text: it.aliasTo }), '.']));
+    }
+    if (it.prevBad) { var pw = h('p', { class: 'warn' }); pw.innerHTML = SVG_WARN; pw.appendChild(h('span', { text: 'Before: ' + MODE_WORD[it.previous] + '. Not possible now: ' + it.prevWhy })); main.appendChild(pw); }
+    if (it.warn) { var w =h('p', { class: 'warn' }); w.innerHTML = SVG_WARN; w.appendChild(h('span', { text: it.warn })); main.appendChild(w); }
+    it.ui.conseq = h('p', { class: 'consequence', hidden: '' });
+    main.appendChild(it.ui.conseq);
+    row.appendChild(main);
+
+    var ctl = h('div', { class: 'ctl' });
+    if (it.tracked) {
+      ctl.appendChild(h('div', { class: 'tracked-state' }, [
+        h('span', { class: 'badge tracked-' + it.tracked, text: 'Already synced: ' + (MODE_WORD[it.tracked] || it.tracked) }),
+        h('span', { class: 'sugg', text: 'Nothing to choose here.' })
+      ]));
+      row.appendChild(ctl);
+      it.ui.row = row;
+      return row;
+    }
+    var name = 'mode-' + it.id;
+    var seg = h('div', { class: 'seg', role: 'radiogroup', 'aria-label': 'How to sync ' + it.name });
+    it.modes.forEach(function (m) {
+      var inp = h('input', { type: 'radio', name: name, id: name + '-' + m, value: m });
+      inp.addEventListener('change', function () { if (inp.checked) setMode(it, m); });
+      seg.appendChild(inp);
+      var lab = h('label', { for: name + '-' + m, class: 'l-' + m, text: MODE_WORD[m] });
+      seg.appendChild(lab);
+      it.ui['r_' + m] = inp;
+      it.ui['l_' + m] = lab;
+    });
+    ctl.appendChild(seg);
+    var r2 = h('div', { class: 'row2' });
+    it.ui.sugg = h('span', { class: 'sugg' });
+    it.ui.notebtn = h('button', { type: 'button', class: 'linkbtn', 'aria-expanded': 'false' });
+    it.ui.notebtn.addEventListener('click', function () { toggleNote(it); });
+    r2.appendChild(it.ui.sugg);
+    var right = h('span');
+    right.appendChild(it.ui.notebtn);
+    if (it.custom) {
+      var rm = h('button', { type: 'button', class: 'linkbtn danger', text: 'Remove', 'aria-label': 'Remove ' + it.path + ' from the list', style: 'margin-left:10px' });
+      rm.addEventListener('click', function () { removeCustom(it); });
+      right.appendChild(rm);
+    }
+    r2.appendChild(right);
+    ctl.appendChild(r2);
+    row.appendChild(ctl);
+
+    if (it.decide) {
+      var sides = h('div', { class: 'sides' });
+      it.ui.sideLink = h('div', { class: 'side s-link' }, [h('b', { text: 'If you choose Link' }),
+        'It follows you to every ' + MAC + '. When the program rewrites the file, the link is repaired at the next sync, up to ' + interval + ' hours later.']);
+      it.ui.sideCopy = h('div', { class: 'side s-copy' }, [h('b', { text: 'If you choose Copy' }),
+        'It stays separate on each ' + MAC + '. Each ' + MAC + ' keeps its own snapshot in the synced folder as a backup, and no ' + MAC + ' changes the file of another.']);
+      sides.appendChild(it.ui.sideLink);
+      sides.appendChild(it.ui.sideCopy);
+      row.appendChild(sides);
+    }
+
+    var note = h('div', { class: 'note', hidden: '' });
+    var nid = 'note-' + it.id;
+    it.ui.ta = h('textarea', { id: nid, rows: '2', placeholder: 'For example: keep this one off my work laptop' });
+    it.ui.ta.addEventListener('input', function () { it.comment = it.ui.ta.value; refreshRow(it); update(true); });
+    note.appendChild(h('label', { for: nid, text: 'Note to the agent about ' + it.name }));
+    note.appendChild(it.ui.ta);
+    it.ui.note = note;
+    row.appendChild(note);
+    it.ui.row = row;
+    return row;
+  }
+
+  function toggleNote(it, force) {
+    var open = typeof force === 'boolean' ? force : it.ui.note.hidden;
+    it.open = open;
+    it.ui.note.hidden = !open;
+    it.ui.notebtn.setAttribute('aria-expanded', String(open));
+    refreshRow(it);
+    if (open && typeof force !== 'boolean') it.ui.ta.focus();
+  }
+
+  function refreshRow(it) {
+    var u = it.ui;
+    if (!u.row) return;
+    var keep = u.row.classList.contains('flash') ? ' flash' : '';
+    u.row.className = 'row m-' + (it.mode === null ? 'undecided' : it.mode) +
+      (it.secret && (it.mode === 'link' || it.mode === 'copy') && !it.tracked ? ' risk' : '') + keep;
+    if (it.tracked) return;
+    it.modes.forEach(function (m) { u['r_' + m].checked = it.mode === m; });
+    u.pend.hidden = it.mode !== null;
+    var rec = it.recommend;
+    var recOk = it.modes.indexOf(rec) >= 0 && rec !== 'skip';
+    var hint = it.modes.indexOf(rec) >= 0 ? rec : '';
+    it.modes.forEach(function (m) { u['l_' + m].classList.toggle('sug', it.mode === null && m === hint); });
+    if (it.mode === null) u.sugg.textContent = hint ? 'Not chosen yet. Suggested: ' + MODE_WORD[hint] + '. Click it to confirm, or pick another.' : 'Not chosen yet';
+    else u.sugg.textContent = it.mode !== rec && recOk ? 'Suggested: ' + MODE_WORD[rec] : '';
+    if (u.sideLink) {
+      u.sideLink.classList.toggle('on', it.mode === 'link');
+      u.sideCopy.classList.toggle('on', it.mode === 'copy');
+      u.sideLink.hidden = it.mode === 'copy';
+      u.sideCopy.hidden = it.mode === 'link';
+      u.sideLink.parentNode.classList.toggle('one', it.mode === 'link' || it.mode === 'copy');
+    }
+    if (u.ta && u.ta.value !== it.comment) u.ta.value = it.comment;
+    var has = it.comment.trim() !== '';
+    u.notebtn.textContent = it.open ? 'Hide note' : has ? 'Edit note (1)' : 'Add note';
+    u.conseq.innerHTML = '';
+    if (it.secret && it.mode === 'link') {
+      u.conseq.hidden = false;
+      u.conseq.appendChild(h('b', { text: 'Linked secret: ' }));
+      u.conseq.appendChild(document.createTextNode('the real file moves into the synced folder, so its keys or tokens live there on every ' + MAC + ', and every daily backup keeps a copy for up to 90 days.'));
+    } else if (it.secret && it.mode === 'copy') {
+      u.conseq.hidden = false;
+      u.conseq.appendChild(h('b', { text: 'Copied secret: ' }));
+      u.conseq.appendChild(document.createTextNode('a snapshot with its keys or tokens will sit in the synced folder, and every daily backup keeps one for up to 90 days.'));
+    } else {
+      u.conseq.hidden = true;
+    }
+  }
+
+  /* ---------- groups ---------- */
+  var groupsEl = $('groups');
+  var groupUI = {};
+
+  function ensureGroup(name) {
+    if (groupUI[name]) return groupUI[name];
+    var d = h('details', { class: 'group', open: '' });
+    var count = h('span', { class: 'gcount' });
+    d.appendChild(h('summary', null, [h('h2', { text: name }), count]));
+    var ul = h('ul', { class: 'rows' });
+    d.appendChild(ul);
+    groupUI[name] = { el: d, count: count, ul: ul, name: name };
+    return groupUI[name];
+  }
+  function placeGroups() {
+    var order = GROUP_ORDER.slice();
+    order.push(PREV_GROUP);
+    items.forEach(function (it) { if (it.group !== CUSTOM_GROUP && order.indexOf(it.group) < 0) order.push(it.group); });
+    order.push(CUSTOM_GROUP);
+    order.forEach(function (g) {
+      var has = items.some(function (it) { return it.group === g; });
+      if (!has) { if (groupUI[g]) groupUI[g].el.hidden = true; return; }
+      groupsEl.appendChild(ensureGroup(g).el);
+    });
+  }
+  function addRow(it) {
+    ensureGroup(it.group).ul.appendChild(buildRow(it));
+    refreshRow(it);
+  }
+  items.forEach(addRow);
+  placeGroups();
+
+  /* ---------- carried over from a previous setup ---------- */
+  if (items.some(function (it) { return it.previous; })) $('chip-before').hidden = false;
+  var prev = data.previous && typeof data.previous === 'object' ? data.previous : null;
+  if (prev) {
+    var nOk = items.filter(function (it) { return it.prevMode; }).length;
+    var nBad = items.filter(function (it) { return it.prevBad; }).length;
+    var miss = Array.isArray(prev.missing) ? prev.missing : [];
+    var ptxt = nOk ? nOk + ' ' + plural(nOk, 'choice was', 'choices were') + ' carried over from your previous setup' : 'No choice could be carried over from your previous setup';
+    if (prev.file) ptxt += ' (' + prev.file + ')';
+    ptxt += nOk ? '. Please review ' + plural(nOk, 'it', 'them') + ' before you send.' : '.';
+    if (nBad) ptxt += ' ' + nBad + ' could not be carried over and ' + plural(nBad, 'needs', 'need') + ' a new choice.';
+    if (miss.length) ptxt += ' ' + miss.length + ' ' + plural(miss.length, 'path', 'paths') + ' from the old setup no longer ' + plural(miss.length, 'exists', 'exist') + ' here.';
+    var pn = h('div', { class: 'callout info', role: 'note' });
+    pn.innerHTML = SVG_INFO;
+    var pbody = h('div', null, [h('p', { text: ptxt })]);
+    if (miss.length) {
+      var dl = h('ul');
+      miss.forEach(function (m) { m = String(m); dl.appendChild(h('li', null, [h('code', { text: /^(~|\/)/.test(m) ? m : '~/' + m })])); });
+      pbody.appendChild(h('details', null, [h('summary', { text: 'Show the missing ' + plural(miss.length, 'path', 'paths') }), dl]));
+    }
+    pn.appendChild(pbody);
+    $('icloud-note').appendChild(pn);
+  }
+
+  /* ---------- state changes ---------- */
+  function setMode(it, m) { it.mode = m; refreshRow(it); update(true); }
+
+  function removeCustom(it) {
+    var i = items.indexOf(it);
+    if (i >= 0) items.splice(i, 1);
+    if (it.ui.row && it.ui.row.parentNode) it.ui.row.parentNode.removeChild(it.ui.row);
+    update(true);
+    $('custom-path').focus();
+  }
+
+  function matches(it) {
+    if (query) {
+      var hay = (it.name + ' ' + it.path + ' ' + it.reason + ' ' + it.group).toLowerCase();
+      var parts = query.toLowerCase().split(/\s+/);
+      for (var i = 0; i < parts.length; i++) if (hay.indexOf(parts[i]) < 0) return false;
+    }
+    if (filter === 'decide') return !it.tracked && it.mode === null;
+    if (filter === 'chosen') return !it.tracked && it.mode !== null && it.mode !== 'skip';
+    if (filter === 'unchosen') return !it.tracked && it.mode === 'skip';
+    if (filter === 'secret') return it.secret;
+    if (filter === 'before') return !!it.previous;
+    return true;
+  }
+
+  var saveTimer = null;
+  var undecided = 0;
+  function update(save) {
+    var nl = 0, nc = 0, na = 0, size = 0, ns = 0, unknown = 0, tracked = 0, visible = 0;
+    undecided = 0;
+    var perGroup = {};
+    items.forEach(function (it) {
+      var pg = perGroup[it.group] || (perGroup[it.group] = { chosen: 0, total: 0, size: 0, shown: 0, tracked: 0, open: 0 });
+      pg.total++;
+      if (it.tracked) { tracked++; pg.tracked++; }
+      else if (it.mode === null) { undecided++; pg.open++; }
+      else if (it.mode !== 'skip') {
+        pg.chosen++;
+        if (it.mode === 'alias') na++;
+        else {
+          pg.size += it.size; size += it.size;
+          if (it.mode === 'link') nl++; else nc++;
+          if (it.custom) unknown++;
+          if (it.secret) ns++;
+        }
+      }
+      var show = matches(it);
+      if (it.ui.row) it.ui.row.hidden = !show;
+      if (show) { pg.shown++; visible++; }
+    });
+    Object.keys(groupUI).forEach(function (g) {
+      var pg = perGroup[g], ui = groupUI[g];
+      if (!pg) { ui.el.hidden = true; return; }
+      ui.el.hidden = pg.shown === 0;
+      var t = pg.chosen + ' of ' + (pg.total - pg.tracked) + ' chosen';
+      if (pg.open) t += ', ' + pg.open + ' to decide';
+      if (pg.tracked) t += ', ' + pg.tracked + ' already synced';
+      if (pg.chosen && pg.size) t += ' · ' + fmtSize(pg.size);
+      ui.count.textContent = t;
+    });
+    $('nomatch').hidden = visible > 0;
+    $('chip-decide').textContent = undecided ? 'To decide (' + undecided + ')' : 'To decide';
+
+    var sum = $('sum');
+    sum.innerHTML = '';
+    if (undecided) sum.appendChild(h('span', { class: 'u' }, [h('b', { text: String(undecided) }), ' still to decide']));
+    sum.appendChild(h('span', { class: 'l' }, [h('b', { text: String(nl) }), ' linked']));
+    sum.appendChild(h('span', { class: 'c' }, [h('b', { text: String(nc) }), ' copied']));
+    if (na) sum.appendChild(h('span', { class: 'a' }, [h('b', { text: String(na) }), plural(na, ' alias', ' aliases')]));
+    sum.appendChild(h('span', null, [h('b', { text: fmtSize(size) }), unknown ? ' + ' + unknown + ' of unknown size' : ' total']));
+    sum.appendChild(h('span', { class: ns ? 's' : '' }, [h('b', { text: String(ns) }), ns === 1 ? ' secret included' : ' secrets included']));
+    if (tracked) sum.appendChild(h('span', { class: 'extra', text: tracked + ' already synced' }));
+    $('tohand').textContent = undecided ? 'Next to decide' : 'Review and copy';
+
+    buildOutput(nl, nc, na);
+    if (save) { clearTimeout(saveTimer); saveTimer = setTimeout(saveDraft, 250); }
+  }
+
+  /* ---------- output ---------- */
+  var out = $('out');
+  function currentSelection() {
+    var list = [], notes = [];
+    items.forEach(function (it) {
+      if (it.tracked || it.mode === null) return;
+      var cm = it.comment.trim();
+      if (it.mode === 'skip') { if (cm) notes.push({ path: it.path, comment: cm }); return; }
+      var o = { path: it.path, mode: it.mode };
+      if (it.mode === 'alias') o.target = it.aliasTo;
+      o.comment = cm;
+      if (it.custom) o.custom = true;
+      list.push(o);
+    });
+    return {
+      homedir_selection: 1,
+      store: storePath,
+      items: list,
+      not_synced_comments: notes,
+      options: {
+        brewfile: !!(features.brew && $('opt-brew').checked),
+        hook: $('opt-hook').checked,
+        agents_doc: !!(agentsDoc && $('opt-agents').checked)
+      },
+      comment: $('overall').value.trim()
+    };
+  }
+  function buildOutput(nl, nc, na) {
+    if (undecided) {
+      out.value = 'Not ready yet: ' + undecided + ' ' + plural(undecided, 'item still needs', 'items still need') + ' your choice (Link, Copy or Don\'t sync).\nChoose them in the list above and this box fills in with your selection.';
+      return;
+    }
+    var lead = 'homedir selection: ' + nl + ' linked, ' + nc + ' copied' + (na ? ', ' + na + ' ' + plural(na, 'alias', 'aliases') : '') + '. This is the complete list: anything not in it is not synced.';
+    out.value = lead + '\n```json\n' + JSON.stringify(currentSelection()) + '\n```';
+  }
+
+  /* ---------- copy ---------- */
+  var copystate = $('copystate');
+  function copyDone(ok) {
+    copystate.className = 'copystate ' + (ok ? 'ok' : 'err');
+    if (ok) {
+      copystate.textContent = 'Copied. Now paste it into the chat with the agent.';
+      $('copybtn').textContent = 'Copied';
+      setTimeout(function () { $('copybtn').textContent = 'Copy selection'; }, 2500);
+    } else {
+      copystate.textContent = 'Your browser blocked copying. The text below is selected: press Cmd+C, then paste it into the chat.';
+      out.focus(); out.select();
+    }
+  }
+  function fallbackCopy() {
+    out.focus(); out.select();
+    var ok = false;
+    try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
+    copyDone(ok);
+  }
+  function goFirstUndecided() {
+    filter = 'all'; query = ''; $('q').value = '';
+    Array.prototype.forEach.call(document.querySelectorAll('.chip'), function (o) { o.setAttribute('aria-pressed', String(o.getAttribute('data-filter') === 'all')); });
+    update(false);
+    var first = null;
+    Array.prototype.forEach.call(groupsEl.querySelectorAll('.row.m-undecided'), function (r) {
+      if (first) return;
+      var id = Number(r.getAttribute('data-id'));
+      items.forEach(function (it) { if (it.id === id) first = it; });
+    });
+    if (!first) return;
+    var g = groupUI[first.group]; if (g) g.el.open = true;
+    first.ui.row.scrollIntoView({ block: 'center' });
+    first.ui.row.classList.add('flash');
+    setTimeout(function () { first.ui.row.classList.remove('flash'); }, 1500);
+    try { first.ui['r_' + first.modes[0]].focus({ preventScroll: true }); } catch (e) { /* ignore */ }
+  }
+  $('copybtn').addEventListener('click', function () {
+    update(false);
+    if (undecided) {
+      copystate.className = 'copystate err';
+      copystate.textContent = undecided + ' ' + plural(undecided, 'item still needs', 'items still need') + ' your choice. Moving to the first one.';
+      goFirstUndecided();
+      return;
+    }
+    var text = out.value;
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(function () { copyDone(true); }, fallbackCopy);
+      } else fallbackCopy();
+    } catch (e) { fallbackCopy(); }
+  });
+  out.addEventListener('focus', function () { out.select(); });
+  out.addEventListener('click', function () { out.select(); });
+  $('tohand').addEventListener('click', function () {
+    if (undecided) { goFirstUndecided(); return; }
+    var el = $('handback');
+    try { el.scrollIntoView({ behavior: 'smooth', block: 'start' }); } catch (e) { el.scrollIntoView(); }
+    $('copybtn').focus({ preventScroll: true });
+  });
+
+  /* ---------- filters ---------- */
+  $('q').addEventListener('input', function () { query = $('q').value.trim(); update(false); });
+  Array.prototype.forEach.call(document.querySelectorAll('.chip'), function (b) {
+    b.addEventListener('click', function () {
+      filter = b.getAttribute('data-filter');
+      Array.prototype.forEach.call(document.querySelectorAll('.chip'), function (o) { o.setAttribute('aria-pressed', String(o === b)); });
+      update(false);
+    });
+  });
+  $('reset').addEventListener('click', function () {
+    items.forEach(function (it) {
+      if (it.tracked || it.custom) return;
+      it.mode = startMode(it);
+      refreshRow(it);
+    });
+    update(true);
+  });
+
+  /* ---------- custom path ---------- */
+  function normalize(s) {
+    s = s.trim();
+    if (!s) return { err: 'Type a path first.' };
+    if (s === '~' || s === '~/') return { err: 'Pick something inside your home folder, not the whole folder.' };
+    if (s.indexOf('~/') === 0) s = s.slice(2);
+    else if (data.home && s.indexOf(data.home + '/') === 0) s = s.slice(data.home.length + 1);
+    else if (s.charAt(0) === '/' || s.charAt(0) === '~') return { err: 'That path is outside your home folder. Use a path that starts with ~/.' };
+    s = s.replace(/\/+/g, '/').replace(/^(\.\/)+/, '').replace(/\/$/, '');
+    if (!s) return { err: 'Type a path first.' };
+    if (s.split('/').indexOf('..') >= 0) return { err: 'A path with ".." is not allowed.' };
+    return { path: s };
+  }
+  $('custom-mode').addEventListener('change', function () {
+    var al = $('custom-mode').value === 'alias';
+    $('custom-target').hidden = !al;
+    if (al) $('custom-target').focus();
+  });
+  $('addform').addEventListener('submit', function (ev) {
+    ev.preventDefault();
+    var msg = $('addmsg');
+    var mode = $('custom-mode').value;
+    var r = normalize($('custom-path').value);
+    if (r.err) { msg.className = 'msg err'; msg.textContent = r.err; return; }
+    var target = $('custom-target').value.trim();
+    if (mode === 'alias' && !target) { msg.className = 'msg err'; msg.textContent = 'An alias needs link text: the file it should point to, such as ../.claude/CLAUDE.md.'; $('custom-target').focus(); return; }
+    var dup = null;
+    items.forEach(function (it) { if (it.path === r.path) dup = it; });
+    if (dup) {
+      msg.className = 'msg err';
+      msg.textContent = '~/' + r.path + ' is already in the list as "' + dup.name + '".';
+      if (dup.ui.row) {
+        var g = groupUI[dup.group]; if (g) g.el.open = true;
+        dup.ui.row.hidden = false;
+        dup.ui.row.scrollIntoView({ block: 'center' });
+        dup.ui.row.classList.add('flash');
+        setTimeout(function () { dup.ui.row.classList.remove('flash'); }, 1500);
+      }
+      return;
+    }
+    var it = makeItem({ path: r.path, name: r.path, group: CUSTOM_GROUP, recommend: mode, modes: mode === 'alias' ? ['alias', 'skip'] : ['link', 'copy', 'skip'], alias_to: mode === 'alias' ? target : '' }, true);
+    it.mode = mode;
+    items.push(it);
+    addRow(it);
+    placeGroups();
+    groupUI[CUSTOM_GROUP].el.hidden = false;
+    groupUI[CUSTOM_GROUP].el.open = true;
+    msg.className = 'msg ok';
+    msg.textContent = 'Added ~/' + r.path + ' as ' + MODE_WORD[mode] + '. It is at the bottom of the list.';
+    $('custom-path').value = ''; $('custom-target').value = '';
+    update(true);
+  });
+
+  /* ---------- draft ---------- */
+  function saveDraft() {
+    var d = { v: 2, modes: {}, comments: {}, custom: [], brew: $('opt-brew').checked, hook: $('opt-hook').checked, agents: $('opt-agents').checked, overall: $('overall').value };
+    items.forEach(function (it) {
+      if (it.tracked) return;
+      if (it.custom) { d.custom.push({ path: it.path, mode: it.mode, comment: it.comment, target: it.aliasTo }); return; }
+      d.modes[it.path] = it.mode;
+      if (it.comment) d.comments[it.path] = it.comment;
+    });
+    storeSet(draftKey, JSON.stringify(d));
+  }
+  function loadDraft() {
+    var s = storeGet(draftKey);
+    if (!s) return false;
+    var d;
+    try { d = JSON.parse(s); } catch (e) { return false; }
+    if (!d || d.v !== 2) return false;
+    var changed = false;
+    items.forEach(function (it) {
+      if (it.tracked) return;
+      if (d.modes && Object.prototype.hasOwnProperty.call(d.modes, it.path)) {
+        var m = d.modes[it.path];
+        if ((m === null && it.decide) || (typeof m === 'string' && it.modes.indexOf(m) >= 0 && (m !== 'alias' || it.aliasTo))) {
+          if (it.mode !== m) changed = true;
+          it.mode = m;
+        }
+      }
+      var c = d.comments && d.comments[it.path];
+      if (typeof c === 'string' && c) { it.comment = c; it.open = true; changed = true; }
+    });
+    (d.custom || []).forEach(function (c) {
+      if (!c || typeof c.path !== 'string' || items.some(function (x) { return x.path === c.path; })) return;
+      var al = c.mode === 'alias' && c.target;
+      var it = makeItem({ path: c.path, name: c.path, group: CUSTOM_GROUP, recommend: c.mode, modes: al ? ['alias', 'skip'] : ['link', 'copy', 'skip'], alias_to: al ? c.target : '' }, true);
+      it.mode = it.modes.indexOf(c.mode) >= 0 ? c.mode : it.modes[0];
+      if (typeof c.comment === 'string') { it.comment = c.comment; it.open = !!c.comment; }
+      items.push(it); addRow(it); changed = true;
+    });
+    placeGroups();
+    if (typeof d.brew === 'boolean') $('opt-brew').checked = d.brew;
+    if (typeof d.hook === 'boolean') $('opt-hook').checked = d.hook;
+    if (typeof d.agents === 'boolean') $('opt-agents').checked = d.agents;
+    if (typeof d.overall === 'string' && d.overall) { $('overall').value = d.overall; changed = true; }
+    items.forEach(function (it) {
+      if (it.open && it.ui.note) { it.ui.note.hidden = false; it.ui.notebtn.setAttribute('aria-expanded', 'true'); }
+      refreshRow(it);
+    });
+    return changed;
+  }
+  var restored = loadDraft();
+  if (restored) {
+    var dn = $('draftnote');
+    dn.hidden = false;
+    dn.textContent = 'Your earlier choices on this page were restored. ';
+    var dis = h('button', { type: 'button', class: 'linkbtn', text: 'Discard them and start over' });
+    dis.addEventListener('click', function () {
+      storeDel(draftKey);
+      items = items.filter(function (it) {
+        if (it.custom) { if (it.ui.row && it.ui.row.parentNode) it.ui.row.parentNode.removeChild(it.ui.row); return false; }
+        return true;
+      });
+      items.forEach(function (it) {
+        if (it.tracked) return;
+        it.mode = startMode(it);
+        it.comment = ''; it.open = false;
+        if (it.ui.note) { it.ui.note.hidden = true; it.ui.notebtn.setAttribute('aria-expanded', 'false'); }
+        refreshRow(it);
+      });
+      $('overall').value = ''; $('opt-brew').checked = true; $('opt-hook').checked = true; $('opt-agents').checked = true;
+      dn.hidden = true;
+      update(false);
+    });
+    dn.appendChild(dis);
+  }
+  ['opt-brew', 'opt-hook', 'opt-agents'].forEach(function (id) { $(id).addEventListener('change', function () { update(true); }); });
+  $('overall').addEventListener('input', function () { update(true); });
+  items.forEach(refreshRow);
+  update(false);
+})();
+</script>
+</body>
+</html>

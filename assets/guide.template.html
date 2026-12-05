@@ -1,0 +1,986 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>How your homedir sync works</title>
+<style>
+/* Layout idea: a reference sheet. A slim contents column on the left, short sections on the right, commands you can copy at the top. */
+:root {
+  --bg: #f4f5f8;
+  --surface: #ffffff;
+  --surface-2: #eceef3;
+  --text: #1b1e27;
+  --muted: #596073;
+  --line: #d9dce5;
+  --focus: #1b6ac9;
+  --link: #17703f;      --link-bg: #e2f3e9;   --link-line: #8fcba8;
+  --copy: #8a5300;      --copy-bg: #fff0d1;   --copy-line: #e7bd6b;
+  --backup: #6540b8;    --backup-bg: #eee8fb; --backup-line: #bba8e6;
+  --icloud: #1a64bf;    --icloud-bg: #e3eefb; --icloud-line: #9cc2ee;
+  --alias: #0b6f73;     --alias-bg: #dcf2f2;  --alias-line: #86cbcc;
+  --warn: #b0251c;      --warn-bg: #fdebe9;   --warn-line: #eca9a3;
+  --shadow: 0 1px 2px rgba(20, 24, 40, .06), 0 4px 16px rgba(20, 24, 40, .05);
+  --font: -apple-system, "SF Pro Text", system-ui, "Segoe UI", sans-serif;
+  --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #12141a;
+    --surface: #1b1e27;
+    --surface-2: #252935;
+    --text: #e9ebf1;
+    --muted: #a0a7b8;
+    --line: #313644;
+    --focus: #6ab0ff;
+    --link: #6fd49b;    --link-bg: #15301f;   --link-line: #2f6a47;
+    --copy: #f1bb5a;    --copy-bg: #33260c;   --copy-line: #7a5a1c;
+    --backup: #b9a0f6;  --backup-bg: #272046; --backup-line: #5b49a0;
+    --icloud: #78b6ff;  --icloud-bg: #14283f; --icloud-line: #2f5f98;
+    --alias: #61d2d4;     --alias-bg: #0f2e30;  --alias-line: #2b6d70;
+    --warn: #ff9189;    --warn-bg: #3a1a19;   --warn-line: #7d3a36;
+    --shadow: 0 1px 2px rgba(0, 0, 0, .4), 0 4px 16px rgba(0, 0, 0, .25);
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #12141a;
+  --surface: #1b1e27;
+  --surface-2: #252935;
+  --text: #e9ebf1;
+  --muted: #a0a7b8;
+  --line: #313644;
+  --focus: #6ab0ff;
+  --link: #6fd49b;    --link-bg: #15301f;   --link-line: #2f6a47;
+  --copy: #f1bb5a;    --copy-bg: #33260c;   --copy-line: #7a5a1c;
+  --backup: #b9a0f6;  --backup-bg: #272046; --backup-line: #5b49a0;
+  --icloud: #78b6ff;  --icloud-bg: #14283f; --icloud-line: #2f5f98;
+  --alias: #61d2d4;     --alias-bg: #0f2e30;  --alias-line: #2b6d70;
+  --warn: #ff9189;    --warn-bg: #3a1a19;   --warn-line: #7d3a36;
+  --shadow: 0 1px 2px rgba(0, 0, 0, .4), 0 4px 16px rgba(0, 0, 0, .25);
+  color-scheme: dark;
+}
+
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; scroll-behavior: smooth; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.55 var(--font); -webkit-font-smoothing: antialiased; }
+code, pre, kbd { font-family: var(--mono); }
+code { font-size: .88em; background: var(--surface-2); border-radius: 5px; padding: 1px 5px; overflow-wrap: anywhere; }
+h1, h2, h3 { text-wrap: balance; margin: 0; line-height: 1.2; }
+p { margin: 0; }
+p + p, p + ul, ul + p, p + .cmdwrap, .cmdwrap + p, p + ol, ol + p, p + .callout, .callout + p { margin-top: 12px; }
+ul, ol { margin: 0; padding-left: 22px; }
+li + li { margin-top: 6px; }
+button, input, select { font: inherit; color: inherit; }
+a { color: var(--icloud); text-underline-offset: 2px; }
+:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; border-radius: 4px; }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+[hidden] { display: none !important; }
+.muted { color: var(--muted); }
+
+.head { max-width: 1040px; margin: 0 auto; padding: 36px 24px 8px; }
+.head h1 { font-size: 2rem; letter-spacing: -.02em; font-weight: 700; }
+.head .who { margin-top: 8px; color: var(--muted); }
+
+.layout { max-width: 1040px; margin: 0 auto; padding: 16px 24px 64px; display: grid; grid-template-columns: 196px minmax(0, 1fr); gap: 40px; align-items: start; }
+.toc { position: sticky; top: 20px; font-size: .9375rem; }
+.toc h2 { font-size: .75rem; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); margin-bottom: 8px; }
+.toc ol { list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 2px; }
+.toc li + li { margin: 0; }
+.toc a { display: block; padding: 5px 10px; border-radius: 8px; text-decoration: none; color: var(--muted); border-left: 2px solid transparent; }
+.toc a:hover { color: var(--text); background: var(--surface-2); }
+.toc a.on { color: var(--text); background: var(--surface); border-left-color: var(--icloud); font-weight: 600; }
+
+main { display: flex; flex-direction: column; gap: 40px; min-width: 0; }
+.sec { scroll-margin-top: 72px; }
+.sec > h2 { font-size: 1.375rem; letter-spacing: -.01em; padding-bottom: 8px; margin-bottom: 14px; border-bottom: 1px solid var(--line); }
+.sec h3 { font-size: 1rem; margin: 20px 0 6px; }
+.sec p, .sec li { max-width: 68ch; }
+.sec .wide { max-width: none; }
+
+.summary { background: var(--surface); border: 1px solid var(--line); border-radius: 14px; padding: 20px 22px; box-shadow: var(--shadow); font-size: 1.0625rem; }
+.summary b { font-weight: 700; }
+.summary .l { color: var(--link); } .summary .c { color: var(--copy); } .summary .a { color: var(--alias); } .summary .b { color: var(--backup); }
+.summary .small { font-size: .9375rem; color: var(--muted); }
+.cmds { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin-top: 16px; }
+.cmdcard { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; display: flex; flex-direction: column; gap: 8px; min-width: 0; box-shadow: var(--shadow); }
+.cmdcard h3 { margin: 0; font-size: .9375rem; }
+.cmdcard p { font-size: .875rem; color: var(--muted); }
+.cmdcard .cmdwrap { margin-top: auto; display: flex; flex-direction: column; }
+.cmdcard pre.cmd { padding-right: 12px; }
+.cmdcard .cmdwrap .cp { position: static; align-self: flex-end; margin-top: 6px; }
+
+.cmdwrap { position: relative; max-width: 100%; }
+pre.cmd {
+  margin: 0; padding: 10px 76px 10px 12px; background: var(--surface-2); border: 1px solid var(--line); border-radius: 10px;
+  font-size: .8125rem; line-height: 1.5; overflow-x: auto; white-space: pre-wrap; overflow-wrap: anywhere; tab-size: 2;
+}
+.cmdwrap .cp {
+  position: absolute; top: 6px; right: 6px; border: 1px solid var(--line); background: var(--surface); border-radius: 7px;
+  padding: 2px 10px; font-size: .8125rem; cursor: pointer;
+}
+.cmdwrap .cp:hover { background: var(--bg); }
+.cmdwrap .cp.ok { color: var(--link); border-color: var(--link-line); }
+.cmdwrap .cp.err { color: var(--warn); border-color: var(--warn-line); }
+
+.callout { display: flex; gap: 12px; padding: 12px 16px; border-radius: 12px; border: 1px solid var(--icloud-line); background: var(--icloud-bg); max-width: 68ch; }
+.callout.warn { border-color: var(--warn-line); background: var(--warn-bg); }
+.callout b { color: var(--icloud); }
+.callout.warn b { color: var(--warn); }
+
+.pill { display: inline-block; font-size: .75rem; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; padding: 1px 8px; border-radius: 6px; border: 1px solid transparent; line-height: 1.55; white-space: nowrap; }
+.pill.link { background: var(--link-bg); color: var(--link); border-color: var(--link-line); }
+.pill.copy { background: var(--copy-bg); color: var(--copy); border-color: var(--copy-line); }
+.pill.alias { background: var(--alias-bg); color: var(--alias); border-color: var(--alias-line); }
+.pill.secret { background: var(--warn-bg); color: var(--warn); border-color: var(--warn-line); }
+.pill.backup { background: var(--backup-bg); color: var(--backup); border-color: var(--backup-line); }
+.pill.plain { background: var(--surface-2); color: var(--muted); border-color: var(--line); }
+
+/* diagram */
+.figure { background: var(--surface); border: 1px solid var(--line); border-radius: 14px; padding: 12px; box-shadow: var(--shadow); }
+.figure svg { display: block; width: 100%; height: auto; }
+.figure .narrow { display: none; max-width: 420px; margin: 0 auto; }
+.legend { display: flex; flex-wrap: wrap; gap: 8px 22px; margin: 12px 4px 4px; padding: 0; list-style: none; font-size: .875rem; }
+.legend li { display: flex; gap: 8px; align-items: center; margin: 0; max-width: none; }
+.legend i { width: 12px; height: 12px; border-radius: 4px; flex: none; border: 1.5px solid; }
+.legend .lk i { background: var(--link-bg); border-color: var(--link); }
+.legend .cp i { background: var(--copy-bg); border-color: var(--copy); border-style: dashed; }
+.legend .al i { background: var(--alias-bg); border-color: var(--alias); }
+.legend .bk i { background: var(--backup-bg); border-color: var(--backup); }
+.legend .ic i { background: var(--icloud-bg); border-color: var(--icloud); }
+svg .panel { fill: var(--surface); stroke: var(--line); stroke-width: 1.5; }
+svg .panel.store { stroke: var(--icloud); stroke-width: 2; fill: var(--icloud-bg); fill-opacity: .35; }
+svg text { font-family: var(--font); fill: var(--text); font-size: 14px; }
+svg .ttl { font-size: 16px; font-weight: 700; }
+svg .sub { font-size: 12px; fill: var(--muted); font-family: var(--mono); }
+svg .lab { font-size: 11px; font-weight: 700; letter-spacing: .06em; }
+svg .mono { font-family: var(--mono); font-size: 12.5px; }
+svg .note { font-size: 12px; font-weight: 600; }
+svg .lk-t { fill: var(--link); } svg .cp-t { fill: var(--copy); } svg .bk-t { fill: var(--backup); } svg .ic-t { fill: var(--icloud); }
+svg .lk-b { fill: var(--link-bg); stroke: var(--link-line); stroke-width: 1.2; }
+svg .cp-b { fill: var(--copy-bg); stroke: var(--copy-line); stroke-width: 1.2; }
+svg .bk-b { fill: var(--backup-bg); stroke: var(--backup); stroke-width: 1.3; }
+svg .lk-a { stroke: var(--link); stroke-width: 2; fill: none; }
+svg .cp-a { stroke: var(--copy); stroke-width: 2; fill: none; stroke-dasharray: 5 4; }
+svg .ic-a { stroke: var(--icloud); stroke-width: 2; fill: none; }
+svg .m-lk { fill: var(--link); } svg .m-cp { fill: var(--copy); } svg .m-ic { fill: var(--icloud); }
+
+/* table */
+.tools { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 12px; }
+.tools input[type="search"] { flex: 1 1 220px; padding: 8px 12px; border-radius: 10px; border: 1px solid var(--line); background: var(--surface); }
+.chips { display: flex; gap: 6px; flex-wrap: wrap; }
+.chip { border: 1px solid var(--line); background: var(--surface); border-radius: 999px; padding: 5px 14px; font-size: .9rem; cursor: pointer; }
+.chip:hover { background: var(--surface-2); }
+.chip[aria-pressed="true"] { background: var(--text); color: var(--bg); border-color: var(--text); }
+.count { color: var(--muted); font-size: .875rem; }
+.tblwrap { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; overflow-x: auto; box-shadow: var(--shadow); }
+table { width: 100%; border-collapse: collapse; font-size: .9375rem; }
+th { text-align: left; font-size: .75rem; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); padding: 10px 14px; border-bottom: 1px solid var(--line); background: var(--surface-2); white-space: nowrap; }
+td { padding: 9px 14px; border-bottom: 1px solid var(--line); vertical-align: baseline; }
+tr:last-child td { border-bottom: 0; }
+td code { background: none; padding: 0; }
+td.how, th:last-child { width: 1%; white-space: nowrap; }
+td.how .tags { flex-wrap: nowrap; }
+td.home { min-width: 200px; }
+.tags { display: flex; gap: 6px; flex-wrap: wrap; }
+.empty { padding: 20px; color: var(--muted); text-align: center; }
+td.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+
+details.q { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; }
+details.q + details.q { margin-top: 8px; }
+details.q > summary { cursor: pointer; padding: 12px 16px; font-weight: 600; list-style: none; display: flex; gap: 10px; align-items: baseline; }
+details.q > summary::-webkit-details-marker { display: none; }
+details.q > summary::before { content: ""; width: 7px; height: 7px; border-right: 2px solid var(--muted); border-bottom: 2px solid var(--muted); transform: rotate(-45deg); flex: none; align-self: center; transition: transform .15s; }
+details.q[open] > summary::before { transform: rotate(45deg); }
+details.q .body { padding: 0 16px 16px 33px; }
+
+.steps { list-style: none; padding: 0; counter-reset: s; display: flex; flex-direction: column; gap: 16px; }
+.steps > li { counter-increment: s; position: relative; padding-left: 40px; margin: 0; }
+.steps > li::before { content: counter(s); position: absolute; left: 0; top: -1px; width: 26px; height: 26px; border-radius: 50%; background: var(--icloud-bg); color: var(--icloud); border: 1px solid var(--icloud-line); text-align: center; font-weight: 700; font-size: .875rem; line-height: 24px; }
+.steps .cmdwrap { margin-top: 8px; }
+.rules { list-style: none; padding: 0; display: grid; gap: 10px; }
+.rules li { margin: 0; background: var(--surface); border: 1px solid var(--line); border-left: 3px solid var(--warn); border-radius: 10px; padding: 10px 14px; max-width: none; }
+.rules b { display: block; }
+
+.nodata { max-width: 560px; margin: 14vh auto 0; padding: 0 20px; text-align: center; }
+.nodata h1 { font-size: 1.5rem; }
+.nodata p { margin-top: 10px; color: var(--muted); }
+
+@media (max-width: 900px) {
+  .layout { grid-template-columns: minmax(0, 1fr); gap: 20px; padding: 0 16px 48px; }
+  .head { padding: 24px 16px 8px; }
+  .head h1 { font-size: 1.625rem; }
+  .toc { position: sticky; top: 0; z-index: 10; margin: 0 -16px; padding: 8px 16px; background: color-mix(in srgb, var(--bg) 92%, transparent); border-bottom: 1px solid var(--line); }
+  .toc h2 { display: none; }
+  .toc ol { flex-direction: row; overflow-x: auto; gap: 6px; padding-bottom: 2px; scrollbar-width: thin; }
+  .toc a { white-space: nowrap; border: 1px solid var(--line); background: var(--surface); border-radius: 999px; padding: 4px 12px; border-left-width: 1px; }
+  .toc a.on { border-color: var(--icloud-line); background: var(--icloud-bg); }
+  .sec { scroll-margin-top: 64px; }
+  .cmds { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 700px) {
+  .figure .wide-svg { display: none; }
+  .figure .narrow { display: block; }
+}
+@media (max-width: 640px) {
+  .summary { padding: 16px; font-size: 1rem; }
+  .tblwrap thead { display: none; }
+  .tblwrap table, .tblwrap tbody { display: block; }
+  .tblwrap tr { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 12px; padding: 10px 14px; border-bottom: 1px solid var(--line); }
+  .tblwrap tr:last-child { border-bottom: 0; }
+  .tblwrap td { display: block; padding: 0; border: 0; }
+  .tblwrap td.where { grid-column: 1; color: var(--muted); font-size: .875rem; }
+  .tblwrap td.how { grid-column: 2; grid-row: 1 / span 2; align-self: center; }
+  .tblwrap td.when, .tblwrap td.size { font-size: .875rem; color: var(--muted); text-align: left; }
+  .tblwrap tr.bk { grid-template-columns: 1fr auto auto; }
+}
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+  * { transition: none !important; }
+}
+@media print {
+  :root:root { --bg: #fff; --surface: #fff; --surface-2: #f1f2f5; --text: #111; --muted: #444; --line: #bbb; color-scheme: light;
+    --link: #17703f; --link-bg: #e2f3e9; --link-line: #8fcba8; --copy: #8a5300; --copy-bg: #fff0d1; --copy-line: #e7bd6b;
+    --backup: #6540b8; --backup-bg: #eee8fb; --backup-line: #bba8e6; --icloud: #1a64bf; --icloud-bg: #e3eefb; --icloud-line: #9cc2ee;
+    --alias: #0b6f73;     --alias-bg: #dcf2f2;  --alias-line: #86cbcc;
+    --warn: #b0251c; --warn-bg: #fdebe9; --warn-line: #eca9a3; --shadow: none; }
+  body { font-size: 11pt; }
+  .toc, .tools, .cmdwrap .cp { display: none !important; }
+  .layout { display: block; padding: 0; }
+  .head { padding: 0 0 8px; }
+  main { gap: 22px; }
+  .sec { break-inside: avoid-page; }
+  .summary, .cmdcard, .figure, .tblwrap, details.q { box-shadow: none; break-inside: avoid; }
+  pre.cmd { white-space: pre-wrap; padding-right: 12px; }
+  .figure .wide-svg { display: block !important; }
+  .figure .narrow { display: none !important; }
+  a { color: inherit; }
+}
+</style>
+</head>
+<body>
+
+<div id="app" hidden>
+  <header class="head">
+    <h1>How your homedir sync works</h1>
+    <p class="who" id="who"></p>
+  </header>
+
+  <div class="layout">
+    <nav class="toc" aria-label="Contents">
+      <h2>Contents</h2>
+      <ol>
+        <li><a href="#setup">Your setup</a></li>
+        <li><a href="#picture">The picture</a></li>
+        <li><a href="#synced">What is synced</a></li>
+        <li><a href="#links">Links</a></li>
+        <li><a href="#copies">Snapshot copies</a></li>
+        <li><a href="#aliases">Aliases</a></li>
+        <li><a href="#backups">Backups</a></li>
+        <li><a href="#hook">Startup hook</a></li>
+        <li><a href="#new-mac" id="toc-new">Another Mac</a></li>
+        <li><a href="#change">Add or remove</a></li>
+        <li><a href="#agents">For coding agents</a></li>
+        <li><a href="#rules">Easy to break</a></li>
+        <li><a href="#secrets">Secrets and privacy</a></li>
+        <li><a href="#trouble">Troubleshooting</a></li>
+      </ol>
+    </nav>
+
+    <main id="main">
+
+      <section class="sec" id="setup">
+        <div class="summary">
+          <p>On <b>{{host}}</b>, <b class="l">{{link_phrase}}</b>, <b class="c">{{copy_phrase}}</b><span data-if="alias"> and <b class="a">{{alias_phrase}}</b> (a second name for another file)</span> in <code>{{store}}</code>, {{icloud_phrase}} <span data-if="brewfile">A list of your Homebrew apps is saved with them. </span>A daily backup is made too: <b class="b">{{n_backups}} {{backups_word}} kept</b> right now, never more than {{max_tars}} and none older than {{max_age}} days.</p>
+          <p style="margin-top:10px" data-if="multi">{{machines_sentence}}</p>
+          <p style="margin-top:10px" data-if="!multi">{{machines_sentence}} Run restore on another {{mac}} to add it.</p>
+          <p style="margin-top:10px" class="small" data-if="secret">{{n_secret}} of the {{n_total}} entries {{secret_verb}} secrets. See <a href="#secrets">Secrets and privacy</a>.</p>
+        </div>
+        <div class="callout warn" style="margin-top:14px" data-if="no_service"><div><b>Caution: no sync service is recognised for this folder.</b> If one does keep it in step on your other {{macs}}, all is well. If it is a plain local folder, the links and daily backups exist on this {{mac}} only, and nothing reaches your other {{macs}}. To change that, tell the agent to move the store to a folder a sync service keeps.</div></div>
+        <div class="cmds">
+          <div class="cmdcard">
+            <h3>Sync now</h3>
+            <p>Refreshes the snapshot copies and makes today's backup. It also runs by itself when you open a terminal, so you will rarely need it.</p>
+            <pre class="cmd">{{q_command}} sync</pre>
+          </div>
+          <div class="cmdcard">
+            <h3>Check that all is well</h3>
+            <p>Shows each item's health, the last sync and backup, and whether the startup hook is in place.</p>
+            <pre class="cmd">{{q_command}} status</pre>
+          </div>
+          <div class="cmdcard">
+            <h3>Set up a new {{mac}}</h3>
+            <p>Run it on the new {{mac}} once the synced folder has finished downloading. It is safe to run twice.</p>
+            <pre class="cmd">bash {{q_command}} restore</pre>
+          </div>
+        </div>
+        <p class="muted" style="margin-top:12px;font-size:.9375rem">The tool is not on your PATH, so use the full path shown above.</p>
+      </section>
+
+      <section class="sec" id="picture">
+        <h2>The picture</h2>
+        <p style="margin-bottom:14px">Links point from your home folder into the store. The store is an ordinary folder<span data-if="!no_service"> that {{svc}} keeps the same on every {{mac}}</span>. Copies flow one way, from your home folder into the store. Backups pile up inside the store.</p>
+        <div class="figure">
+          <svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false">
+            <defs>
+              <marker id="mk-lk" markerUnits="userSpaceOnUse" markerWidth="12" markerHeight="12" refX="9" refY="6" orient="auto-start-reverse"><path class="m-lk" d="M1 1 L10 6 L1 11 z"/></marker>
+              <marker id="mk-cp" markerUnits="userSpaceOnUse" markerWidth="12" markerHeight="12" refX="9" refY="6" orient="auto-start-reverse"><path class="m-cp" d="M1 1 L10 6 L1 11 z"/></marker>
+              <marker id="mk-ic" markerUnits="userSpaceOnUse" markerWidth="12" markerHeight="12" refX="9" refY="6" orient="auto-start-reverse"><path class="m-ic" d="M1 1 L10 6 L1 11 z"/></marker>
+            </defs>
+          </svg>
+
+          <svg class="wide-svg" viewBox="0 0 840 316" role="img" aria-labelledby="dg-t dg-d">
+            <title id="dg-t">How the sync is laid out</title>
+            <desc id="dg-d">Your home folder holds links to live items in the store folder and sends snapshot copies one way into the store's copies folder. The store folder is kept the same on a second {{mac}} by the sync service. The second {{mac}}'s home folder links to the same live items and receives each copy once. Daily backup archives stack inside the store.</desc>
+            <!-- panels -->
+            <rect class="panel" x="10" y="10" width="240" height="296" rx="14"/>
+            <rect class="panel store" x="300" y="10" width="240" height="296" rx="14"/>
+            <rect class="panel" x="590" y="10" width="240" height="296" rx="14"/>
+            <text class="ttl" x="26" y="38" data-slot="a-title">This Mac</text>
+            <text class="sub" x="26" y="56" data-slot="a-sub">~</text>
+            <text class="ttl" x="316" y="38">Store folder</text>
+            <text class="sub" x="316" y="56" data-slot="s-sub">~/Documents/homedir</text>
+            <text class="ttl" x="606" y="38" data-slot="b-title">Another Mac</text>
+            <text class="sub" x="606" y="56">{{same_acct}}</text>
+            <!-- home A -->
+            <text class="lab lk-t" x="26" y="82">LINKED</text>
+            <g data-slot-group="hl">
+              <rect class="lk-b" x="24" y="90" width="212" height="30" rx="8"/><text class="mono" x="34" y="110" data-slot="hl0"></text>
+              <rect class="lk-b" x="24" y="126" width="212" height="30" rx="8"/><text class="mono" x="34" y="146" data-slot="hl1"></text>
+              <rect class="lk-b" x="24" y="162" width="212" height="30" rx="8"/><text class="mono" x="34" y="182" data-slot="hl2"></text>
+            </g>
+            <text class="lab cp-t" x="26" y="216">COPIED</text>
+            <rect class="cp-b" x="24" y="224" width="212" height="30" rx="8"/><text class="mono" x="34" y="244" data-slot="hc0"></text>
+            <rect class="cp-b" x="24" y="260" width="212" height="30" rx="8"/><text class="mono" x="34" y="280" data-slot="hc1"></text>
+            <!-- store -->
+            <rect class="lk-b" x="314" y="68" width="212" height="102" rx="10"/>
+            <text class="lab lk-t" x="326" y="88">LIVE ITEMS</text>
+            <text class="mono" x="326" y="110" data-slot="sl0"></text>
+            <text class="mono" x="326" y="130" data-slot="sl1"></text>
+            <text class="mono" x="326" y="150" data-slot="sl2"></text>
+            <rect class="cp-b" x="314" y="180" width="212" height="58" rx="10" stroke-dasharray="5 4"/>
+            <text class="lab cp-t" x="326" y="198">COPIES/ SNAPSHOTS</text>
+            <text class="mono" x="326" y="220" data-slot="sc0"></text>
+            <rect class="bk-b" x="334" y="244" width="172" height="40" rx="8" opacity=".45"/>
+            <rect class="bk-b" x="324" y="251" width="192" height="40" rx="8" opacity=".7"/>
+            <rect class="bk-b" x="314" y="258" width="212" height="40" rx="8"/>
+            <text class="lab bk-t" x="326" y="274">BACKUPS/</text>
+            <text class="note bk-t" x="326" y="291">one tar for each day</text>
+            <!-- home B -->
+            <text class="lab lk-t" x="606" y="82">LINKED</text>
+            <rect class="lk-b" x="604" y="90" width="212" height="30" rx="8"/><text class="mono" x="614" y="110" data-slot="hl0"></text>
+            <rect class="lk-b" x="604" y="126" width="212" height="30" rx="8"/><text class="mono" x="614" y="146" data-slot="hl1"></text>
+            <rect class="lk-b" x="604" y="162" width="212" height="30" rx="8"/><text class="mono" x="614" y="182" data-slot="hl2"></text>
+            <text class="lab cp-t" x="606" y="216">COPIED, ONCE</text>
+            <rect class="cp-b" x="604" y="224" width="212" height="30" rx="8"/><text class="mono" x="614" y="244" data-slot="hc0"></text>
+            <rect class="cp-b" x="604" y="260" width="212" height="30" rx="8"/><text class="mono" x="614" y="280" data-slot="hc1"></text>
+            <!-- arrows A -> store -->
+            <path class="lk-a" d="M238 105 C 270 105, 280 92, 310 92" marker-end="url(#mk-lk)"/>
+            <path class="lk-a" d="M238 141 C 270 141, 280 120, 310 120" marker-end="url(#mk-lk)"/>
+            <path class="lk-a" d="M238 177 C 270 177, 280 148, 310 148" marker-end="url(#mk-lk)"/>
+            <path class="cp-a" d="M238 239 C 270 239, 280 205, 310 205" marker-end="url(#mk-cp)"/>
+            <path class="cp-a" d="M238 275 C 270 275, 280 215, 310 215" marker-end="url(#mk-cp)"/>
+            <!-- arrows store -> B -->
+            <path class="lk-a" d="M602 105 C 570 105, 560 92, 530 92" marker-end="url(#mk-lk)"/>
+            <path class="lk-a" d="M602 141 C 570 141, 560 120, 530 120" marker-end="url(#mk-lk)"/>
+            <path class="lk-a" d="M602 177 C 570 177, 560 148, 530 148" marker-end="url(#mk-lk)"/>
+            <path class="cp-a" d="M530 205 C 560 205, 570 239, 602 239" marker-end="url(#mk-cp)"/>
+            <path class="cp-a" d="M530 215 C 560 215, 570 275, 602 275" marker-end="url(#mk-cp)"/>
+            <!-- iCloud -->
+            <path class="ic-a" d="M254 28 H 296" marker-start="url(#mk-ic)" marker-end="url(#mk-ic)"/>
+            <path class="ic-a" d="M544 28 H 586" marker-start="url(#mk-ic)" marker-end="url(#mk-ic)"/>
+            <text class="note ic-t" x="275" y="20" text-anchor="middle">{{svc_short}}</text>
+            <text class="note ic-t" x="565" y="20" text-anchor="middle">{{svc_short}}</text>
+          </svg>
+
+          <svg class="narrow" viewBox="0 0 360 708" role="img" aria-labelledby="dn-t dn-d">
+            <title id="dn-t">How the sync is laid out</title>
+            <desc id="dn-d">Your home folder sends links and snapshot copies down into the store folder, which the sync service keeps the same on a second {{mac}}. Daily backups stack inside the store. The second {{mac}} links to the same live items and receives each copy once.</desc>
+            <rect class="panel" x="8" y="8" width="344" height="198" rx="14"/>
+            <rect class="panel store" x="8" y="258" width="344" height="236" rx="14"/>
+            <rect class="panel" x="8" y="546" width="344" height="154" rx="14"/>
+            <text class="ttl" x="22" y="34" data-slot="a-title">This Mac</text>
+            <text class="sub" x="22" y="52" data-slot="a-sub">~</text>
+            <text class="lab lk-t" x="22" y="78">LINKED</text>
+            <text class="lab cp-t" x="192" y="78">COPIED</text>
+            <rect class="lk-b" x="20" y="86" width="152" height="28" rx="7"/><text class="mono" x="28" y="105" data-slot="hl0"></text>
+            <rect class="lk-b" x="20" y="120" width="152" height="28" rx="7"/><text class="mono" x="28" y="139" data-slot="hl1"></text>
+            <rect class="lk-b" x="20" y="154" width="152" height="28" rx="7"/><text class="mono" x="28" y="173" data-slot="hl2"></text>
+            <rect class="cp-b" x="188" y="86" width="152" height="28" rx="7"/><text class="mono" x="196" y="105" data-slot="hc0"></text>
+            <rect class="cp-b" x="188" y="120" width="152" height="28" rx="7"/><text class="mono" x="196" y="139" data-slot="hc1"></text>
+
+            <text class="ttl" x="22" y="284">Store folder</text>
+            <text class="sub" x="22" y="302" data-slot="s-sub">~/Documents/homedir</text>
+            <rect class="lk-b" x="20" y="314" width="152" height="102" rx="9"/>
+            <text class="lab lk-t" x="30" y="333">LIVE ITEMS</text>
+            <text class="mono" x="30" y="356" data-slot="sl0"></text>
+            <text class="mono" x="30" y="377" data-slot="sl1"></text>
+            <text class="mono" x="30" y="398" data-slot="sl2"></text>
+            <rect class="cp-b" x="188" y="314" width="152" height="102" rx="9" stroke-dasharray="5 4"/>
+            <text class="lab cp-t" x="198" y="333">COPIES/</text>
+            <text class="mono" x="198" y="356" data-slot="sc0"></text>
+            <text class="mono" x="198" y="377" data-slot="sc1"></text>
+            <rect class="bk-b" x="38" y="426" width="284" height="40" rx="8" opacity=".45"/>
+            <rect class="bk-b" x="29" y="433" width="302" height="40" rx="8" opacity=".7"/>
+            <rect class="bk-b" x="20" y="440" width="320" height="44" rx="8"/>
+            <text class="lab bk-t" x="32" y="458">BACKUPS/</text>
+            <text class="note bk-t" x="32" y="475">one tar for each day</text>
+
+            <text class="ttl" x="22" y="572" data-slot="b-title">Another Mac</text>
+            <text class="sub" x="22" y="590">{{same_acct}}</text>
+            <text class="lab lk-t" x="22" y="616">LINKED</text>
+            <text class="lab cp-t" x="192" y="616">COPIED, ONCE</text>
+            <rect class="lk-b" x="20" y="624" width="152" height="28" rx="7"/><text class="mono" x="28" y="643" data-slot="hl0"></text>
+            <rect class="lk-b" x="20" y="658" width="152" height="28" rx="7"/><text class="mono" x="28" y="677" data-slot="hl1"></text>
+            <rect class="cp-b" x="188" y="624" width="152" height="28" rx="7"/><text class="mono" x="196" y="643" data-slot="hc0"></text>
+            <rect class="cp-b" x="188" y="658" width="152" height="28" rx="7"/><text class="mono" x="196" y="677" data-slot="hc1"></text>
+
+            <path class="lk-a" d="M96 186 V 254" marker-end="url(#mk-lk)"/>
+            <path class="cp-a" d="M264 152 V 254" marker-end="url(#mk-cp)"/>
+            <path class="ic-a" d="M180 210 V 254" marker-start="url(#mk-ic)" marker-end="url(#mk-ic)"/>
+            <text class="note ic-t" x="190" y="236">{{svc_short}}</text>
+            <path class="lk-a" d="M96 542 V 498" marker-end="url(#mk-lk)"/>
+            <path class="cp-a" d="M264 498 V 542" marker-end="url(#mk-cp)"/>
+            <path class="ic-a" d="M180 498 V 542" marker-start="url(#mk-ic)" marker-end="url(#mk-ic)"/>
+            <text class="note ic-t" x="190" y="525">{{svc_short}}</text>
+          </svg>
+          <ul class="legend">
+            <li class="lk"><i></i><span><b>Link</b>: one live file, follows you to every {{mac}}</span></li>
+            <li class="cp"><i></i><span><b>Copy</b>: a snapshot kept as a backup, one way into the store</span></li>
+            <li class="al" data-if="alias"><i></i><span><b>Alias</b>: a second name for another file; nothing is stored</span></li>
+            <li class="bk"><i></i><span><b>Backup</b>: a tar of the whole store each day</span></li>
+            <li class="ic" data-if="!no_service"><i></i><span><b>{{svc_leg}}</b>: keeps the store folder the same on each {{mac}}</span></li>
+          </ul>
+        </div>
+      </section>
+
+      <section class="sec" id="synced">
+        <h2>What is synced</h2>
+        <p style="margin-bottom:12px">Everything homedir looks after, in one list. The same list is kept in <code>manifest.tsv</code> inside the store folder.</p>
+        <div class="tools">
+          <label class="sr" for="eq">Search the list</label>
+          <input type="search" id="eq" placeholder="Search by path" autocomplete="off" spellcheck="false">
+          <div class="chips" role="group" aria-label="Show">
+            <button type="button" class="chip" data-f="all" aria-pressed="true">All</button>
+            <button type="button" class="chip" data-f="link" aria-pressed="false">Links</button>
+            <button type="button" class="chip" data-f="copy" aria-pressed="false">Copies</button>
+            <button type="button" class="chip" data-f="alias" aria-pressed="false" data-if="alias">Aliases</button>
+            <button type="button" class="chip" data-f="secret" aria-pressed="false">Secrets</button>
+          </div>
+          <span class="count" id="ecount" role="status" aria-live="polite"></span>
+        </div>
+        <div class="tblwrap">
+          <table>
+            <thead><tr><th scope="col">In your home folder</th><th scope="col">Where it lives in the store</th><th scope="col">How</th></tr></thead>
+            <tbody id="etbody"></tbody>
+          </table>
+          <p class="empty" id="eempty" hidden>Nothing matches.</p>
+        </div>
+        <p class="muted wide" style="margin-top:10px;font-size:.9375rem" data-if="brewfile">Your Homebrew apps are also saved as <code>copies/&lt;machine name&gt;/Brewfile</code>, one per {{mac}}, refreshed on each sync.</p>
+      </section>
+
+      <section class="sec" id="links">
+        <h2>How links work</h2>
+        <p>A linked item is moved into the store folder, and a shortcut (a symbolic link) takes its place in your home folder. Programs open the file in your home folder as before, and are really reading the file in the store. It is one file with two names. Edit either name and you have edited the same file.</p>
+        <p data-if="!no_service">{{svc}} carries the store to your other {{macs}}, so a change you make here shows up there. Nothing has to be synced for links; they are live.</p>
+        <p data-if="no_service">Nothing is known to carry the store to your other {{macs}}. If a sync service does, a change you make here shows up there. Nothing has to be synced for links; they are live.</p>
+        <p>To see one, look for the arrow:</p>
+        <div class="cmdwrap"><pre class="cmd">ls -l ~/{{ex_link}}</pre></div>
+        <p class="muted">The line ends with <code>-&gt;</code> and the path of the real file in the store.</p>
+        <h3>When a program replaces a link</h3>
+        <p>Some programs save by writing a new file and renaming it over the old one. That swaps your link for a plain file. Linking such a file is a fair choice: it is the only way the setting follows you to your other {{macs}}. The cost is that the link needs repairing.</p>
+        <p data-if="relink">Repair is on, so the next sync notices and puts the link back, up to {{interval}} hours after the program saved. How it decides:</p>
+        <ul data-if="relink">
+          <li>The plain file is identical to the one in the store: the link is simply put back.</li>
+          <li>It differs and is newer: the store's current version is first saved in <code>_homedir/replaced/</code> inside the store (the newest 5 per file are kept), then the new content is written into the store's file, then the link is put back.</li>
+          <li>It differs and is older than the store's file, because another {{mac}} changed it meanwhile: your file is renamed <code>name.pre-homedir</code> and the link is put back.</li>
+          <li>Folders are never repaired automatically; status reports them.</li>
+        </ul>
+        <p data-if="relink">To repair right now instead of waiting:</p>
+        <div class="cmdwrap" data-if="relink"><pre class="cmd">{{q_command}} relink</pre></div>
+        <p data-if="!relink">Repair is turned off (<code>RELINK=0</code> in <code>homedir.conf</code> in the store folder). The sync only writes a warning to the log, and you fix a replaced file by hand. See Troubleshooting.</p>
+      </section>
+
+      <section class="sec" id="copies">
+        <h2>How snapshot copies work</h2>
+        <p>A copy is the other way round: the real file stays in your home folder, and the store keeps a snapshot of it in <code>copies/</code>. These are files that programs rewrite by saving a new file and renaming it over the old one. That would replace a link with a plain file and silently stop the sync, so they are copied instead.</p>
+        <h3>The limits</h3>
+        <ul>
+          <li>A snapshot is only as fresh as the last sync: at most every {{interval}} hours, and only when you open a terminal.</li>
+          <li>Never edit a snapshot. Edit the original in your home folder; the next sync copies it over.</li>
+          <li>Each {{mac}} keeps its own snapshot, in <code>copies/&lt;machine name&gt;/</code>. A copied file is never changed by another {{mac}}. A new {{mac}} gets the most recent snapshot once, at restore, and only if the file is missing there. After that each {{mac}} keeps its own file.</li>
+          <li>Copies go one way, from your home folder into the store. If two {{macs}} hold different versions of the same file, each one's snapshot keeps its own version.</li>
+          <li>If you want a rewritten file to follow you to every {{mac}}, link it instead. See <a href="#links">Links</a>.</li>
+        </ul>
+      </section>
+
+      <section class="sec" id="aliases">
+        <h2>Aliases</h2>
+        <p>An alias makes one path in your home folder a second name for another file you already sync. The usual case: <code>~/.codex/AGENTS.md</code> as a second name for <code>~/.claude/CLAUDE.md</code>, so two coding agents read one instruction file.</p>
+        <p>Nothing extra is stored. The store only remembers that the shortcut should exist, and restore makes it again on a new {{mac}}. The link text is kept exactly as written; a relative one such as <code>../.claude/CLAUDE.md</code> is read from the folder that holds the alias.</p>
+        <div data-if="alias" style="margin-top:12px"><p class="muted" style="margin-bottom:8px">Your aliases:</p><ul id="aliaslist"></ul></div>
+        <h3>Add or remove one</h3>
+        <div class="cmdwrap"><pre class="cmd">{{q_command}} add alias ~/.codex/AGENTS.md ../.claude/CLAUDE.md
+{{q_command}} remove ~/.codex/AGENTS.md</pre></div>
+        <p>If a plain file is already in the way, it is replaced only when its content is identical to what the alias points to. If the two differ, the tool says so and you merge them by hand first. Removing an alias deletes only the shortcut. Do not also keep a copy of an alias: that would copy the target a second time, and status says so.</p>
+      </section>
+
+      <section class="sec" id="backups">
+        <h2>Backups</h2>
+        <p>The synced folder keeps only the latest version of each file, so a mistake syncs to every {{mac}}. The daily backups in <code>backups/</code> are the way back.</p>
+        <h3>When and what</h3>
+        <p>The first sync of each calendar day makes one backup, a compressed tar of the whole store: live items and copies, with their permissions. A day with no terminal opened has no backup. Each tar holds the same secrets as the folder, is not encrypted, and is readable only by you (mode 600).</p>
+        <h3>How long they are kept</h3>
+        <p>The newest <b>{{keep_latest}}</b> are kept. On top of those, for each of <b>{{ages}}</b> days back, the oldest backup that is no older than that is kept too. Everything else is deleted. So there are at most <b>{{max_tars}}</b> backups, and none older than <b>{{max_age}}</b> days. Nothing is deleted when making the day's backup failed.</p>
+        <div id="bkwrap" style="margin-top:16px">
+          <p class="muted" style="margin-bottom:8px">Your backups right now: {{n_backups}} {{backups_noun}}, {{backups_total}} in all.</p>
+          <div class="tblwrap"><table>
+            <thead><tr><th scope="col">Day</th><th scope="col">Time</th><th scope="col">Size</th><th scope="col">Why it is kept</th></tr></thead>
+            <tbody id="bktbody"></tbody>
+          </table></div>
+        </div>
+        <p class="muted" id="bknone" hidden>There are no backups yet. The first sync makes one.</p>
+        <h3>Get one file back</h3>
+        <p>Do not extract a backup over the store: that would roll back everything else too. Unpack it somewhere else and copy back only what you need.</p>
+        <ol class="steps">
+          <li>Go to the store and see what is there.
+            <div class="cmdwrap"><pre class="cmd">cd {{q_store}}
+ls backups</pre></div></li>
+          <li>Unpack the backup you want into a scratch folder, and find the file.
+            <div class="cmdwrap"><pre class="cmd">mkdir /tmp/hd
+tar -xzf backups/{{ex_backup}} -C /tmp/hd
+find /tmp/hd -name "{{ex_link_base}}"</pre></div></li>
+          <li>Copy the old version back. For a linked item, put it back in the store:
+            <div class="cmdwrap"><pre class="cmd">cp /tmp/hd/{{store_name}}/{{ex_link_store}} {{ex_link_store}}</pre></div>
+            <p style="margin-top:8px">For a copy, the real file is in your home folder, so copy the snapshot there instead:</p>
+            <div class="cmdwrap"><pre class="cmd">cp /tmp/hd/{{store_name}}/{{ex_copy_store}} ~/{{ex_copy}}</pre></div></li>
+        </ol>
+        <p class="muted">The first folder inside each tar is named after the store folder. Make today's backup by hand with <code>{{command}} backup</code>; it does nothing if today's exists.</p>
+      </section>
+
+      <section class="sec" id="hook">
+        <h2>The startup hook</h2>
+        <p>Syncing runs by itself, from your terminal's startup file. Each time a terminal opens, the hook checks when the last run was. If it was more than <b>{{interval}} hours</b> ago, it starts a sync in the background at low priority. The sync copies changed snapshots, repairs replaced links, makes the day's backup and prunes old ones. It adds no delay and prints nothing.</p>
+        <ul>
+          <li><b>Where it lives:</b> <span data-if="shell_fish">a small file, <code>{{hook_file}}</code>, that fish reads whenever it starts.</span><span data-if="shell_block">a short block in <code>{{hook_file}}</code>, between two marker comment lines. If that file is itself a link, the block is written through the link.</span><span data-if="shell_other">your shell ({{shell}}) is not one the tool can set up, so the line has to be added by hand. <code>{{command}} hook install</code> prints it.</span></li>
+          <li><b>The stamp:</b> <code>{{stamp}}</code>. Its modification time is the last run. Delete it and the next terminal you open syncs at once.</li>
+          <li><b>The log:</b> <code>{{log}}</code> records what was copied and which backups were made or removed.</li>
+        </ul>
+        <h3>Why not a background job</h3>
+        <p data-if="tcc">macOS refuses background jobs access to <code>~/Documents</code> and iCloud Drive, so a scheduled job fails with "Operation not permitted". The terminal is allowed in, so the sync rides on it. The catch: if you open no terminal on a day, nothing syncs and no backup is made that day.</p>
+        <p data-if="!tcc">A scheduled background job may be refused access to the folder, or may not run at all while you are logged out. A terminal is always allowed in, so the sync rides on it. The catch: if you open no terminal on a day, nothing syncs and no backup is made that day.</p>
+        <p>Check, reinstall or remove the hook:</p>
+        <div class="cmdwrap"><pre class="cmd">{{q_command}} hook status
+{{q_command}} hook install
+{{q_command}} hook remove</pre></div>
+      </section>
+
+      <section class="sec" id="new-mac">
+        <h2>Setting up another {{mac}}</h2>
+        <ol class="steps">
+          <li data-if="in_icloud"><b>Sign in to the same iCloud account</b> and turn on iCloud Drive<span data-if="icloud_documents"> and Desktop &amp; Documents Folders</span>.</li>
+          <li data-if="svc_other"><b>Sign in to {{svc}} with the same account</b> and let it sync the folder that holds the store, so <code>{{store}}</code> appears there too.</li>
+          <li data-if="no_service"><b>Get the store folder onto the new {{mac}}.</b> No sync service is recognised for it, so use whatever syncs it for you, or copy the folder over by hand.</li>
+          <li><b>Wait for the folder.</b> <code>{{store}}</code> must finish downloading before the next step.<span data-if="in_icloud"> In Finder, a cloud icon beside it means it is still coming.</span></li>
+          <li data-if="tcc"><b>Allow your terminal into the folder.</b> macOS asks the first time a terminal touches <span data-if="icloud_drive">iCloud Drive</span><span data-if="!icloud_drive">Documents</span>. Say yes. You can change it under System Settings, Privacy &amp; Security, Files &amp; Folders.</li>
+          <li><b>Run restore.</b>
+            <div class="cmdwrap"><pre class="cmd">bash {{q_command}} restore</pre></div>
+            <p style="margin-top:8px">Restore <span data-if="in_icloud">keeps the folder downloaded, fixes permissions iCloud may have dropped, </span>creates the links and aliases, and copies a snapshot to the home folder where nothing exists yet (this {{mac}}'s own, else the most recent one). Anything already in the way is renamed to <code>name.pre-homedir</code>, never deleted. It adds this {{mac}} to the list and installs the startup hook. A second run changes nothing.</p></li>
+          <li data-if="brewfile"><b>Install your apps.</b>
+            <div class="cmdwrap"><pre class="cmd">brew bundle --file={{q_store}}/copies/&lt;machine name&gt;/Brewfile</pre></div></li>
+          <li><b>Reinstall what is not stored.</b> SSH private keys and logins to services are never kept in the store. Programs themselves are not either<span data-if="brewfile">; the Brewfile only lists the Homebrew ones</span>.</li>
+        </ol>
+        <p>The store finds itself from where it sits, so this works even if the user name on the new {{mac}} is different. To rehearse without touching the new {{mac}}'s home folder, give restore a scratch folder: <code>bash {{command}} restore /tmp/restore-test</code>. No hook is installed in a rehearsal.</p>
+      </section>
+
+      <section class="sec" id="change">
+        <h2>Adding and removing items</h2>
+        <p>Use the tool, not the file manager, so the list stays in step with the folder. Or ask the agent to do it.</p>
+        <div class="cmdwrap"><pre class="cmd">{{q_command}} add link ~/.config/mytool
+{{q_command}} add copy ~/.gitconfig
+{{q_command}} add alias ~/.codex/AGENTS.md ../.claude/CLAUDE.md
+{{q_command}} remove ~/.config/mytool</pre></div>
+        <p>Add <code>-n</code> to any of them to see what would happen without changing anything.</p>
+        <h3>Link or copy?</h3>
+        <ul>
+          <li><b>Link</b> folders and files you edit by hand. Also link a file a program rewrites if you want it on every {{mac}}; the link is repaired after the program saves.</li>
+          <li><b>Copy</b> a file you want kept per {{mac}}, with a snapshot as a backup: files a program rewrites, and files that change constantly.</li>
+          <li><b>Alias</b> a path that should be the same file as another path you already sync.</li>
+          <li>Never add a whole folder that holds logins, logs or caches, such as <code>~/.ssh</code>, <code>~/.claude</code>, <code>~/.codex</code>, <code>~/.config/gcloud</code>, <code>~/.gnupg</code> or <code>~/.aws</code>. Add single files inside it. The tool refuses these, and also private keys, credential stores, caches and folders that contain sockets.</li>
+        </ul>
+        <p>Removing a linked item moves it back into your home folder and takes it off the list.</p>
+      </section>
+
+      <section class="sec" id="agents">
+        <h2>For coding agents</h2>
+        <p>The full description of this setup is <code>README.homedir.md</code> in the store: the three kinds of entry, the rules and the commands. Coding agents do not read a README on their own, but they do read <code>AGENTS.md</code> and <code>CLAUDE.md</code>, in every session they start under your home folder. So the store also carries a few-line <code>AGENTS.md</code> that only says your config files are synced, to change them with care, and to read the README first. It is kept short on purpose: a long file there would be loaded into every session.</p>
+        <p data-if="agents_doc">On this {{mac}}, <code>~/AGENTS.md</code> is a link to that note, <code>~/CLAUDE.md</code> is an alias of it, and <code>~/README.homedir.md</code> is a link to the full description. Restore makes them on a new {{mac}} like any other entry.</p>
+        <p data-if="!agents_doc">The note is not installed in your home folder. This makes <code>~/AGENTS.md</code> a link to it, <code>~/CLAUDE.md</code> a second name for it, and <code>~/README.homedir.md</code> a link to the full description:</p>
+        <div class="cmdwrap" data-if="!agents_doc"><pre class="cmd">{{q_command}} agents-doc install</pre></div>
+        <p data-if="!agents_doc">If either file already exists and is not ours, the tool changes nothing and names the file. Then add the note's few lines to your own file by hand (<code>{{command}} agents-doc print</code> shows them).</p>
+        <p>Check or remove it with <code>{{command}} agents-doc status</code> and <code>{{command}} agents-doc remove</code>.</p>
+      </section>
+
+      <section class="sec" id="rules">
+        <h2>Rules that are easy to break</h2>
+        <ul class="rules">
+          <li><b>Write through a symlink, never over it.</b>Saving a linked file by writing a new file and renaming it into place replaces the link with a plain file, and the file stops syncing until the link is repaired<span data-if="relink"> at the next sync</span>. Check with <code>ls -l</code> that it still shows an arrow.</li>
+          <li><b>Never edit a snapshot.</b>Anything inside <code>copies/</code> is overwritten by the next sync. Edit the original in your home folder.</li>
+          <li data-if="tcc"><b>No scheduled background jobs.</b>macOS refuses them access to Documents and iCloud Drive. That is why the sync starts from the terminal.</li>
+          <li data-if="!tcc"><b>No scheduled background jobs.</b>They may be refused access to the folder. That is why the sync starts from the terminal.</li>
+          <li data-if="tcc"><b>Apps need permission for the folder.</b>Any terminal or app that reads a linked file must be allowed into <span data-if="icloud_drive">iCloud Drive</span><span data-if="!icloud_drive">the Documents folder</span>. A terminal without that permission starts with no config.</li>
+          <li data-if="in_icloud"><b>Keep the folder downloaded.</b>The store is pinned with "Keep Downloaded" so iCloud never removes the files and a shell never waits on a download. Leave that on.</li>
+          <li data-if="svc_other"><b>Keep the folder available offline.</b>If {{svc}} can store files online only, set the store folder to stay on this {{mac}}, so a shell never waits on a download.</li>
+          <li><b>Do not roll back by extracting over the store.</b>Unpack a backup somewhere else and copy back single files.</li>
+        </ul>
+      </section>
+
+      <section class="sec" id="secrets">
+        <h2>Secrets and privacy</h2>
+        <p data-if="in_icloud">iCloud Drive is end-to-end encrypted only if Advanced Data Protection is turned on for your Apple account. Without it, Apple holds the keys. Anything in the store, secrets included, is as private as your iCloud account.</p>
+        <p data-if="svc_other">The store folder and its backups are as private as your {{svc}} account, because that is what keeps them in step. Check whether {{svc}} offers end-to-end encryption, and whether it is turned on. Anything in the store, secrets included, is only as private as that account.</p>
+        <p data-if="no_service">No sync service is recognised for this folder. If one syncs it, the folder and its backups are as private as that service's account: check whether it offers end-to-end encryption. If none does, they are as private as this {{mac}}.</p>
+        <ul>
+          <li>SSH private keys and credential stores are never put in the store. Only settings files such as <code>ssh/config</code> are.</li>
+          <li>Every backup holds the same secrets as the folder, and is not encrypted: a key you remove or replace stays in older backups until they age out, up to {{max_age}} days. Delete those tars from <code>backups/</code> by hand if that matters.</li>
+        </ul>
+        <div style="margin-top:14px" data-if="secret">
+          <p class="muted" style="margin-bottom:8px">Entries on your list that hold secrets:</p>
+          <div class="tags" id="seclist" style="gap:8px"></div>
+        </div>
+        <p class="muted" data-if="!secret" style="margin-top:12px">None of your entries are marked as holding secrets.</p>
+      </section>
+
+      <section class="sec" id="trouble">
+        <h2>Troubleshooting</h2>
+        <details class="q">
+          <summary>A linked file stopped syncing</summary>
+          <div class="body">
+            <p>A program probably replaced the link with a plain file. Look:</p>
+            <div class="cmdwrap"><pre class="cmd">ls -l ~/{{ex_link}}
+{{q_command}} status</pre></div>
+            <p>If there is no arrow, or status says <code>not-a-symlink</code>, it is a plain file now.</p>
+            <p data-if="relink">Repair is on, so the next sync fixes this by itself. To fix it now:</p>
+            <div class="cmdwrap" data-if="relink"><pre class="cmd">{{q_command}} relink ~/{{ex_link}}</pre></div>
+            <p data-if="relink">Your newer version is kept: the old store version is saved in <code>_homedir/replaced/</code>. If the store's file was newer, yours is renamed <code>{{ex_link_base}}.pre-homedir</code> beside it. Folders are not repaired automatically; put them back by hand.</p>
+            <p data-if="!relink">Repair is turned off. If the plain file holds the version you want, copy it into the store and let restore put the link back:</p>
+            <div class="cmdwrap" data-if="!relink"><pre class="cmd">cp ~/{{ex_link}} {{q_store}}/{{ex_link_store}}
+bash {{q_command}} restore</pre></div>
+            <p data-if="!relink">Restore renames the plain file to <code>{{ex_link_base}}.pre-homedir</code> and makes the link again. You can also turn repair on with <code>RELINK=1</code> in <code>homedir.conf</code>.</p>
+            <p>If you would rather this file stayed per {{mac}}, remove it and add it again as a copy.</p>
+          </div>
+        </details>
+        <details class="q">
+          <summary>A terminal starts with no config</summary>
+          <div class="body">
+            <p>The terminal cannot read the store. Check, in this order:</p>
+            <ul>
+              <li data-if="tcc">It lacks permission. In System Settings, Privacy &amp; Security, Files &amp; Folders, allow that terminal into <span data-if="icloud_drive">iCloud Drive</span><span data-if="!icloud_drive">Documents</span>. Then open a new window.</li>
+              <li>The folder has not finished downloading, for example right after setting up a new {{mac}}. Wait, then run status.</li>
+              <li>The link is broken. <code>ls -l</code> on the file shows where it points.</li>
+            </ul>
+          </div>
+        </details>
+        <details class="q">
+          <summary>Nothing has synced lately</summary>
+          <div class="body">
+            <p>Syncing only happens when a terminal opens. See when it last ran and whether the hook is in place:</p>
+            <div class="cmdwrap"><pre class="cmd">{{q_command}} status
+{{q_command}} hook status
+ls -l {{q_stamp}}
+tail -n 20 {{q_log}}</pre></div>
+            <p>To sync right now, run <code>{{command}} sync</code>. To make the next terminal do it, delete the stamp file. If the hook is missing, run <code>{{command}} hook install</code>.</p>
+          </div>
+        </details>
+        <details class="q">
+          <summary>A download is stuck</summary>
+          <div class="body">
+            <ul>
+              <li data-if="in_icloud">Check you are online and signed in to iCloud (System Settings, your name, iCloud) and that the disk has free space.</li>
+              <li data-if="!in_icloud">Check you are online, that your sync service is running and signed in, and that the disk has free space.</li>
+              <li data-if="in_icloud">In Finder, find the stuck item inside <code>{{store}}</code> and choose Download Now from its menu.</li>
+              <li data-if="!in_icloud">In the sync service's app, look for a paused sync or an error for <code>{{store}}</code>, and make the item available offline.</li>
+              <li>Run <code>{{command}} status</code>. An item marked <code>missing</code> has not arrived yet, or was deleted.</li>
+              <li>If it stays stuck, restart the {{mac}} and check again.</li>
+            </ul>
+          </div>
+        </details>
+      </section>
+
+    </main>
+  </div>
+</div>
+
+<main class="nodata" id="nodata" hidden>
+  <h1>No data yet</h1>
+  <p>This page is a template. Once homedir is set up, it fills this page with your own setup and saves it in the store folder as <code>guide.html</code>.</p>
+</main>
+
+<script type="application/json" id="homedir-data">
+__HOMEDIR_DATA__
+</script>
+
+<script>
+(function () {
+  'use strict';
+  var $ = function (id) { return document.getElementById(id); };
+
+  var data = null;
+  try {
+    var raw = $('homedir-data').textContent.trim();
+    if (raw && raw.indexOf('__HOMEDIR_DATA__') === -1) data = JSON.parse(raw);
+  } catch (e) { data = null; }
+  if (!data || !Array.isArray(data.entries)) { $('nodata').hidden = false; return; }
+  $('app').hidden = false;
+
+  function h(tag, attrs, kids) {
+    var n = document.createElement(tag);
+    if (attrs) for (var k in attrs) { if (k === 'class') n.className = attrs[k]; else if (k === 'text') n.textContent = attrs[k]; else n.setAttribute(k, attrs[k]); }
+    (kids || []).forEach(function (c) { if (c) n.appendChild(typeof c === 'string' ? document.createTextNode(c) : c); });
+    return n;
+  }
+  function esc(s) { return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
+  function fmtSize(b) {
+    b = Number(b) || 0;
+    if (b < 1000) return b + ' B';
+    if (b < 1e6) return (b / 1000).toFixed(b < 1e4 ? 1 : 0) + ' KB';
+    if (b < 1e9) return (b / 1e6).toFixed(b < 1e7 ? 1 : 0) + ' MB';
+    return (b / 1e9).toFixed(1) + ' GB';
+  }
+  function plural(n, one, many) { return n === 1 ? one : many; }
+  function joinList(a) { return a.length < 2 ? a.join('') : a.slice(0, -1).join(', ') + ' and ' + a[a.length - 1]; }
+  /* shell-safe path: ~/x stays as is; a path with spaces or odd characters becomes "$HOME/x" */
+  function sh(p) {
+    if (/^[A-Za-z0-9_\/.~@%+=:,-]+$/.test(p)) return p;
+    var q = p.indexOf('~/') === 0 ? '$HOME/' + p.slice(2) : p;
+    return '"' + q.replace(/(["\\`])/g, '\\$1') + '"';
+  }
+  function shArg(p) { return sh(p); }
+
+  var entries = data.entries;
+  var links = entries.filter(function (e) { return e.mode === 'link'; });
+  var copies = entries.filter(function (e) { return e.mode === 'copy'; });
+  var aliases = entries.filter(function (e) { return e.mode === 'alias'; });
+  var secrets = entries.filter(function (e) { return e.secret; });
+  var backups = (data.backups || []).slice().sort(function (a, b) { return a.name < b.name ? 1 : -1; });
+  var machines = data.machines || [];
+  var store = data.store || '~/Documents/homedir';
+  var command = data.command || (store + '/_homedir/homedir');
+  var keepLatest = Number(data.keep_latest) || 7;
+  var ages = (data.keep_ages && data.keep_ages.length ? data.keep_ages : [14, 30, 60, 90]).map(Number);
+  var maxAge = Math.max.apply(null, ages);
+  var interval = Number(data.interval_hours) || 6;
+  var shell = data.shell || '';
+  var icloud = data.icloud || 'documents';
+  var os = data.os === 'linux' ? 'linux' : 'macos';
+  var inIcloud = typeof data.in_icloud === 'boolean' ? data.in_icloud : icloud !== 'none';
+  var service = typeof data.service === 'string' ? data.service.trim() : (inIcloud ? 'iCloud Drive' : '');
+  if (inIcloud && !service) service = 'iCloud Drive';
+  var mac = os === 'linux' ? 'computer' : 'Mac', macs = os === 'linux' ? 'computers' : 'Macs';
+  /* short names for the narrow gaps in the diagram */
+  var SHORT = { 'iCloud Drive': 'iCloud', 'Google Drive': 'Drive' };
+  var svcShort = !service ? 'sync' : (SHORT[service] || (service.length <= 9 ? service : 'sync'));
+  var sameAcct = !service ? 'same sync account' : service === 'Syncthing' ? 'same Syncthing setup'
+    : /^(iCloud Drive|Dropbox|Google Drive|OneDrive|Box)$/.test(service) ? 'same ' + (SHORT[service] === 'Drive' ? 'Google' : SHORT[service] || service) + ' account' : 'same sync account';
+  var totalBytes = backups.reduce(function (s, b) { return s + (Number(b.size) || 0); }, 0);
+
+  function storeOf(e) {
+    if (e.mode === 'alias') return '';
+    var s = e.store || e.home.replace(/(^|\/)\./g, '$1');
+    if (e.mode === 'copy' && s.indexOf('copies/') !== 0) s = 'copies/' + s;
+    return s;
+  }
+  var exL = links[0] || { home: '.zshrc', store: 'zshrc', mode: 'link' };
+  var exC = copies[0] || { home: '.gitconfig', store: 'copies/gitconfig', mode: 'copy' };
+  var exLs = storeOf(exL), exCs = storeOf(exC);
+
+  var icloudPhrase = inIcloud && icloud === 'documents' ? 'a folder that iCloud keeps the same on every ' + mac + ', because your Documents folder is synced.'
+    : inIcloud && icloud === 'drive' ? 'which lives in iCloud Drive, so iCloud keeps it the same on every ' + mac + '.'
+    : inIcloud ? 'a folder that iCloud keeps the same on every ' + mac + '.'
+    : service ? 'a folder that ' + service + ' keeps the same on every ' + mac + '.'
+    : 'a folder with no recognised sync service, so it may not be reaching your other ' + macs + '.';
+  var machineNames = machines.map(function (m) { return m.host; });
+  var machinesSentence = machines.length > 1
+    ? machines.length + ' ' + macs + ' are set up: ' + joinList(machineNames) + '.'
+    : machines.length === 1 ? 'One ' + mac + ' is set up: ' + machines[0].host + '.' : (data.host || 'This ' + mac) + ' is the only ' + mac + ' so far.';
+  var storeName = store.replace(/\/+$/, '').split('/').pop() || 'homedir';
+
+  var vals = {
+    mac: mac, macs: macs, svc: service || 'your sync service', svc_short: svcShort, svc_leg: service || 'Sync service', same_acct: sameAcct,
+    host: data.host || 'this ' + mac, user: data.user || '', store: store, command: command, shell: shell,
+    hook_file: data.hook_file || '', log: data.log || '~/Library/Logs/homedir-sync.log', stamp: data.stamp || '~/.local/state/homedir/sync.stamp',
+    interval: interval, keep_latest: keepLatest, ages: joinList(ages.map(String)), max_age: maxAge, max_tars: keepLatest + ages.length,
+    n_link: links.length, n_copy: copies.length, n_alias: aliases.length,
+    link_phrase: links.length === 1 ? '1 item is linked' : links.length + ' items are linked', copy_phrase: copies.length === 1 ? '1 is kept as a snapshot copy' : copies.length + ' are kept as snapshot copies',
+    alias_phrase: aliases.length === 1 ? '1 is an alias' : aliases.length + ' are aliases', n_total: entries.length, n_secret: secrets.length,
+    secret_verb: secrets.length === 1 ? 'holds' : 'hold',
+    n_backups: backups.length, backups_word: plural(backups.length, 'backup is', 'backups are'), backups_noun: backups.length === 1 ? 'backup' : 'backups',
+    backups_total: fmtSize(totalBytes), icloud_phrase: icloudPhrase, machines_sentence: machinesSentence,
+    q_store: sh(store), q_command: sh(command), q_log: sh(vals_log()), q_stamp: sh(data.stamp || '~/.local/state/homedir/sync.stamp'),
+    store_name: storeName,
+    ex_link: exL.home, ex_link_store: exLs, ex_link_base: exL.home.split('/').pop(), ex_copy: exC.home, ex_copy_store: exCs,
+    ex_backup: backups.length ? backups[0].name : 'YYYY-MM-DD_HHMMSS.tar.gz'
+  };
+  function vals_log() { return data.log || '~/Library/Logs/homedir-sync.log'; }
+  /* the tilde-quoted forms are built after the plain ones */
+  vals.q_log = sh(vals_log());
+  /* the store folder appears in prose as "n backups are kept"; fix grammar for one */
+  if (backups.length === 1) vals.backups_word = 'backup is';
+
+  var flags = {
+    brewfile: !!data.brewfile, relink: data.relink !== false, alias: aliases.length > 0,
+    agents_doc: entries.some(function (e) { return e.home === 'AGENTS.md'; }), secret: secrets.length > 0, multi: machines.length > 1,
+    in_icloud: inIcloud, no_service: !service, svc_other: !!service && !inIcloud, tcc: os === 'macos' && inIcloud,
+    icloud_drive: icloud === 'drive', icloud_documents: icloud === 'documents',
+    shell_fish: shell === 'fish', shell_block: shell === 'zsh' || shell === 'bash', shell_other: shell !== 'fish' && shell !== 'zsh' && shell !== 'bash'
+  };
+
+  var main = $('main');
+  main.innerHTML = main.innerHTML.replace(/\{\{(\w+)\}\}/g, function (m, k) {
+    return Object.prototype.hasOwnProperty.call(vals, k) ? esc(vals[k]) : m;
+  });
+  Array.prototype.forEach.call(main.querySelectorAll('[data-if]'), function (el) {
+    var k = el.getAttribute('data-if'), neg = k.charAt(0) === '!';
+    if (neg) k = k.slice(1);
+    var on = !!flags[k];
+    if (neg ? on : !on) el.parentNode.removeChild(el);
+  });
+
+  $('toc-new').textContent = 'Another ' + mac;
+  $('who').textContent = (data.user || 'you') + ' on ' + (data.host || 'this ' + mac) + (data.generated ? ' · written ' + data.generated.slice(0, 10) : '');
+
+  /* ----- entries table ----- */
+  var tb = $('etbody');
+  var rows = entries.map(function (e) {
+    var tags = h('div', { class: 'tags' }, [
+      h('span', { class: 'pill ' + e.mode, text: e.mode === 'link' ? 'Link' : e.mode === 'alias' ? 'Alias' : 'Copy' }),
+      e.secret ? h('span', { class: 'pill secret', text: 'secret' }) : null
+    ]);
+    var tr = h('tr', null, [
+      h('td', { class: 'home' }, [h('code', { text: '~/' + e.home }), e.type === 'dir' ? h('span', { class: 'muted', text: '  folder' }) : null]),
+      h('td', { class: 'where' }, e.mode === 'alias' ? ['A second name for ', h('code', { text: e.target || '' }), h('span', { class: 'muted', text: ' (nothing stored)' })] : [h('code', { text: storeOf(e) })]),
+      h('td', { class: 'how' }, [tags])
+    ]);
+    tb.appendChild(tr);
+    return { e: e, tr: tr, text: (e.home + ' ' + storeOf(e) + ' ' + (e.target || '')).toLowerCase() };
+  });
+  var ef = 'all', eq = '';
+  function filterEntries() {
+    var n = 0;
+    rows.forEach(function (r) {
+      var ok = (!eq || r.text.indexOf(eq) >= 0) && (ef === 'all' || (ef === 'secret' ? r.e.secret : r.e.mode === ef));
+      r.tr.hidden = !ok; if (ok) n++;
+    });
+    $('ecount').textContent = n + ' of ' + rows.length + ' shown';
+    $('eempty').hidden = n > 0;
+  }
+  $('eq').addEventListener('input', function () { eq = $('eq').value.trim().toLowerCase(); filterEntries(); });
+  Array.prototype.forEach.call(document.querySelectorAll('.chip'), function (b) {
+    b.addEventListener('click', function () {
+      ef = b.getAttribute('data-f');
+      Array.prototype.forEach.call(document.querySelectorAll('.chip'), function (o) { o.setAttribute('aria-pressed', String(o === b)); });
+      filterEntries();
+    });
+  });
+  filterEntries();
+
+  /* ----- backups ----- */
+  if (!backups.length) { $('bkwrap').hidden = true; $('bknone').hidden = false; }
+  backups.forEach(function (b, i) {
+    var m = /^(\d{4}-\d{2}-\d{2})_(\d{2})(\d{2})/.exec(b.name);
+    var day = m ? m[1] : b.name, time = m ? m[2] + ':' + m[3] : '';
+    var recent = i < keepLatest;
+    $('bktbody').appendChild(h('tr', { class: 'bk' }, [
+      h('td', { class: 'day' }, [h('code', { text: day })]),
+      h('td', { class: 'when', text: time }),
+      h('td', { class: 'size num', text: fmtSize(b.size) }),
+      h('td', { class: 'how' }, [h('span', { class: 'pill ' + (recent ? 'backup' : 'plain'), text: recent ? 'newest ' + keepLatest : 'long-term pick' })])
+    ]));
+  });
+
+  /* ----- aliases list ----- */
+  var al = $('aliaslist');
+  if (al) aliases.forEach(function (e) {
+    al.appendChild(h('li', null, [h('code', { text: '~/' + e.home }), ' is a second name for ', h('code', { text: e.target || '' })]));
+  });
+
+  /* ----- secrets list ----- */
+  var sl = $('seclist');
+  if (sl) secrets.forEach(function (e) { sl.appendChild(h('code', { text: '~/' + e.home })); });
+
+  /* ----- diagram slots ----- */
+  function trunc(s, n) { return s.length <= n ? s : s.slice(0, Math.ceil((n - 1) / 2)) + '\u2026' + s.slice(s.length - Math.floor((n - 1) / 2)); }
+  var defL = ['.zshrc', '.config/git', 'scripts'], defC = ['.gitconfig', '.kube/config'];
+  var hl = links.map(function (e) { return e.home; }), hc = copies.map(function (e) { return e.home; });
+  var sl2 = links.map(storeOf), sc = copies.map(function (e) { return storeOf(e).replace(/^copies\//, ''); });
+  function pick(arr, def, i) { return arr[i] != null ? arr[i] : 'e.g. ' + def[i]; }
+  var machine2 = machines.filter(function (m) { return m.host !== data.host; })[0];
+  Array.prototype.forEach.call(document.querySelectorAll('svg [data-slot]'), function (t) {
+    var s = t.getAttribute('data-slot'), v = '';
+    var narrow = !!t.closest('.narrow');
+    var n = narrow ? 17 : 24;
+    var i = Number(s.slice(2));
+    if (s === 'a-title') v = data.host || 'This ' + mac;
+    else if (s === 'a-sub') v = '~  (your home folder)';
+    else if (s === 'b-title') v = machine2 ? machine2.host : 'Another ' + mac;
+    else if (s === 's-sub') v = inIcloud && icloud === 'drive' ?'iCloud Drive > ' + storeName : store;
+    else if (s.indexOf('hl') === 0) v = hl[i] != null ? '~/' + hl[i] : 'e.g. ~/' + defL[i];
+    else if (s.indexOf('hc') === 0) v = hc[i] != null ? '~/' + hc[i] : 'e.g. ~/' + defC[i];
+    else if (s.indexOf('sl') === 0) v = pick(sl2, ['zshrc', 'config/git', 'scripts'], i);
+    else if (s.indexOf('sc') === 0) v = pick(sc, ['gitconfig', 'kube/config'], i);
+    t.textContent = trunc(v, s.indexOf('title') > 0 ? 28 : s === 's-sub' ? (narrow ? 40 : 26) : s === 'a-sub' ? 30 : n);
+  });
+
+  /* ----- copy buttons ----- */
+  function selectNode(n) { try { var r = document.createRange(); r.selectNodeContents(n); var s = window.getSelection(); s.removeAllRanges(); s.addRange(r); } catch (e) { /* ignore */ } }
+  Array.prototype.forEach.call(document.querySelectorAll('pre.cmd'), function (pre) {
+    var wrap = pre.parentNode;
+    if (!wrap.classList.contains('cmdwrap')) { wrap = h('div', { class: 'cmdwrap' }); pre.parentNode.insertBefore(wrap, pre); wrap.appendChild(pre); }
+    var btn = h('button', { type: 'button', class: 'cp', text: 'Copy', 'aria-label': 'Copy this command' });
+    var tmr = null;
+    function done(ok) {
+      btn.className = 'cp ' + (ok ? 'ok' : 'err');
+      btn.textContent = ok ? 'Copied' : 'Press Cmd+C';
+      if (!ok) selectNode(pre);
+      clearTimeout(tmr);
+      tmr = setTimeout(function () { btn.className = 'cp'; btn.textContent = 'Copy'; }, 2200);
+    }
+    function fallback() {
+      selectNode(pre);
+      var ok = false;
+      try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
+      done(ok);
+    }
+    btn.addEventListener('click', function () {
+      var text = pre.textContent;
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).then(function () { done(true); }, fallback);
+        else fallback();
+      } catch (e) { fallback(); }
+    });
+    wrap.appendChild(btn);
+  });
+
+  /* ----- contents highlight ----- */
+  var links2 = Array.prototype.slice.call(document.querySelectorAll('.toc a'));
+  function mark(id) { links2.forEach(function (a) { a.className = a.getAttribute('href') === '#' + id ? 'on' : ''; }); }
+  if ('IntersectionObserver' in window) {
+    var seen = {};
+    var io = new IntersectionObserver(function (es) {
+      es.forEach(function (e) { seen[e.target.id] = e.isIntersecting; });
+      var first = null;
+      links2.forEach(function (a) { var id = a.getAttribute('href').slice(1); if (!first && seen[id]) first = id; });
+      if (first) mark(first);
+    }, { rootMargin: '-10% 0px -70% 0px' });
+    links2.forEach(function (a) { var s = document.getElementById(a.getAttribute('href').slice(1)); if (s) io.observe(s); });
+  }
+  links2.forEach(function (a) { a.addEventListener('click', function () { mark(a.getAttribute('href').slice(1)); }); });
+
+  window.addEventListener('beforeprint', function () {
+    Array.prototype.forEach.call(document.querySelectorAll('details'), function (d) { d.open = true; });
+  });
+})();
+</script>
+</body>
+</html>

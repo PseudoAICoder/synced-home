@@ -1,0 +1,827 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>homedir: how your config follows you across Macs</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #E4E8EE; }
+  body { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px;
+         font-family: -apple-system, "SF Pro Text", system-ui, sans-serif; }
+  #stage { display: block; width: min(96vw, calc((100vh - 70px) * 16 / 9)); height: auto; background: #EEF1F5;
+           border-radius: 10px; box-shadow: 0 10px 40px rgba(28, 36, 48, .12); }
+  #ui { display: flex; align-items: center; gap: 12px; width: min(96vw, calc((100vh - 70px) * 16 / 9)); color: #5D6878; font-size: 14px; }
+  #ui button { font: inherit; padding: 6px 14px; border-radius: 8px; border: 1px solid #C9D0DA; background: #fff; color: #1C2430; cursor: pointer; min-width: 74px; }
+  #ui button:focus-visible, #ui input:focus-visible { outline: 3px solid #2477E6; outline-offset: 2px; }
+  #ui input { flex: 1; accent-color: #2477E6; }
+  #ui output { font-family: ui-monospace, "SF Mono", Menlo, monospace; min-width: 64px; text-align: right; }
+  html.render, html.render body { width: 1920px; height: 1080px; overflow: hidden; background: #EEF1F5; display: block; }
+  html.render #stage { width: 1920px; height: 1080px; border-radius: 0; box-shadow: none; }
+  html.render #ui { display: none; }
+</style>
+</head>
+<body>
+<svg id="stage" viewBox="0 0 1920 1080" width="1920" height="1080" role="img"
+     aria-label="Animation: config files on one Mac move into an iCloud-synced folder, links are left behind, a second Mac restores them, edits travel between the Macs, and daily backups give a way back.">
+  <defs>
+    <filter id="shadow" x="-20%" y="-20%" width="140%" height="150%">
+      <feDropShadow dx="0" dy="10" stdDeviation="16" flood-color="#1C2430" flood-opacity=".09"/>
+    </filter>
+    <filter id="glow" x="-100%" y="-100%" width="300%" height="300%">
+      <feGaussianBlur stdDeviation="7"/>
+    </filter>
+    <linearGradient id="screen" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#E7EEF7"/><stop offset="1" stop-color="#C7D6EA"/>
+    </linearGradient>
+    <linearGradient id="metal" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#D7DCE3"/><stop offset="1" stop-color="#B4BCC7"/>
+    </linearGradient>
+    <radialGradient id="bgGlow" cx="50%" cy="40%" r="70%">
+      <stop offset="0" stop-color="#F6F8FB"/><stop offset="1" stop-color="#E9EDF2"/>
+    </radialGradient>
+  </defs>
+  <rect width="1920" height="1080" fill="url(#bgGlow)"/>
+  <g id="world"></g>
+  <g id="captions"></g>
+  <g id="endcard"></g>
+</svg>
+<div id="ui">
+  <button id="play" type="button">Pause</button>
+  <input id="scrub" type="range" min="0" max="55" step="0.01" value="0" aria-label="Position in the animation">
+  <output id="clock">0.0 s</output>
+</div>
+<script>
+(function () {
+'use strict';
+const DURATION = 55;
+const NS = 'http://www.w3.org/2000/svg';
+const SANS = '-apple-system, "SF Pro Text", "SF Pro Display", system-ui, sans-serif';
+const MONO = 'ui-monospace, "SF Mono", Menlo, monospace';
+const C = {
+  ink: '#1C2430', sub: '#5D6878', faint: '#98A2B0', line: '#D2D8E0', white: '#FFFFFF', panel: '#F6F7F9',
+  green: '#1E9E58', greenT: '#E2F4EA', greenD: '#167A44',
+  amber: '#D08A10', amberT: '#FCF0D9', amberD: '#95600A',
+  purple: '#7650D6', purpleT: '#EEE8FC', purpleD: '#5B3CB5',
+  blue: '#2477E6', blueT: '#E1EDFC', blueD: '#1A60C0', blueF: '#CFE1F8',
+  red: '#D83A3A', redT: '#FCE6E6', redD: '#B32A2A',
+  cyan: '#22B5CC', magenta: '#E0559F', term: '#1F2530', termBar: '#2A313D', termText: '#E4E8EE', termSub: '#8C96A5'
+};
+
+// ---------- helpers ----------
+const clamp = (x, a = 0, b = 1) => x < a ? a : x > b ? b : x;
+const Ease = {
+  io: p => p < .5 ? 4 * p * p * p : 1 - Math.pow(-2 * p + 2, 3) / 2,
+  out: p => 1 - Math.pow(1 - p, 3),
+  in: p => p * p * p,
+  lin: p => p,
+  back: p => { const c1 = 1.5, c3 = c1 + 1; return 1 + c3 * Math.pow(p - 1, 3) + c1 * Math.pow(p - 1, 2); }
+};
+const P = (t, a, b, f = Ease.io) => f(clamp((t - a) / (b - a)));
+const L = (a, b, p) => a + (b - a) * p;
+function kf(t, fr, f = Ease.io) {
+  if (t <= fr[0][0]) return fr[0][1];
+  for (let i = 1; i < fr.length; i++) {
+    if (t <= fr[i][0]) {
+      const [t0, v0] = fr[i - 1], [t1, v1] = fr[i];
+      const p = t1 === t0 ? 1 : f((t - t0) / (t1 - t0));
+      return Array.isArray(v0) ? v0.map((v, j) => L(v, v1[j], p)) : L(v0, v1, p);
+    }
+  }
+  return fr[fr.length - 1][1];
+}
+// visible between a and b with fades
+const vis = (t, a, b, fi = .35, fo = .35) => Math.min(P(t, a, a + fi, Ease.out), 1 - P(t, b - fo, b, Ease.in));
+const rgb = c => [1, 3, 5].map(i => parseInt(c.slice(i, i + 2), 16));
+const mix = (a, b, p) => { const A = rgb(a), B = rgb(b); return 'rgb(' + A.map((v, i) => Math.round(L(v, B[i], clamp(p)))).join(',') + ')'; };
+function el(tag, attrs, parent) {
+  const e = document.createElementNS(NS, tag);
+  if (attrs) for (const k in attrs) e.setAttribute(k, attrs[k]);
+  if (parent) parent.appendChild(e);
+  return e;
+}
+function set(e, attrs) { for (const k in attrs) e.setAttribute(k, attrs[k]); }
+function txt(parent, s, o = {}) {
+  const e = el('text', {
+    x: o.x || 0, y: o.y || 0, 'font-size': o.size || 28, 'font-family': o.mono ? MONO : SANS,
+    'font-weight': o.weight || 400, fill: o.fill || C.ink, 'text-anchor': o.anchor || 'start'
+  }, parent);
+  if (o.ls) e.setAttribute('letter-spacing', o.ls);
+  e.textContent = s;
+  return e;
+}
+const fmt = n => Math.round(n * 100) / 100;
+
+const svg = document.getElementById('stage');
+const world = document.getElementById('world');
+const layers = {};
+['devices', 'windows', 'arrows', 'chips', 'over', 'shelf', 'pulses'].forEach(n => layers[n] = el('g', { id: 'l-' + n }, world));
+const updates = [];
+const on = f => updates.push(f);
+
+// ---------- glyphs (drawn around 0,0, about 24 px) ----------
+function glyph(parent, kind) {
+  const g = el('g', { fill: 'none', 'stroke-width': 2.4, 'stroke-linejoin': 'round', 'stroke-linecap': 'round' }, parent);
+  if (kind === 'page') el('path', { d: 'M-8,-12 h10 l7,7 v17 h-17 z M2,-12 v7 h7' }, g);
+  if (kind === 'folder') el('path', { d: 'M-11,-9 h8 l3,3 h11 v15 h-22 z' }, g);
+  if (kind === 'link') {
+    const r = el('g', { transform: 'rotate(-45)' }, g);
+    el('rect', { x: -12, y: -5, width: 14, height: 10, rx: 5 }, r);
+    el('rect', { x: -2, y: -5, width: 14, height: 10, rx: 5 }, r);
+  }
+  if (kind === 'lock') { el('rect', { x: -8, y: -3, width: 16, height: 13, rx: 2.5 }, g); el('path', { d: 'M-5,-3 v-4 a5,5 0 0 1 10,0 v4' }, g); }
+  if (kind === 'copy') { el('rect', { x: -10, y: -11, width: 13, height: 15, rx: 2.5 }, g); el('rect', { x: -3, y: -4, width: 13, height: 15, rx: 2.5 }, g); }
+  if (kind === 'box') { el('rect', { x: -10, y: -5, width: 20, height: 15, rx: 2 }, g); el('rect', { x: -12, y: -11, width: 24, height: 6, rx: 1.5 }, g); el('path', { d: 'M-3,0 h6' }, g); }
+  return g;
+}
+
+// ---------- chips: a file or folder name in a rounded pill ----------
+const STYLE = {
+  plain: { fill: C.white, stroke: C.line, ink: C.ink, sw: 2 },
+  ghost: { fill: '#F1F3F6', stroke: '#C3CAD4', ink: C.faint, sw: 2 },
+  link: { fill: C.greenT, stroke: C.green, ink: C.greenD, sw: 2.5 },
+  copy: { fill: C.amberT, stroke: C.amber, ink: C.amberD, sw: 2.5 },
+  key: { fill: '#F3F4F6', stroke: '#C3CAD4', ink: C.sub, sw: 2 },
+  store: { fill: C.white, stroke: '#B9C9DE', ink: C.ink, sw: 2 },
+  backup: { fill: C.purpleT, stroke: C.purple, ink: C.purpleD, sw: 2.5 },
+  bad: { fill: C.redT, stroke: C.red, ink: C.redD, sw: 2.5 }
+};
+function makeChip(parent, name, icons, size = 28) {
+  const g = el('g', {}, parent);
+  const rect = el('rect', { x: 0, y: -28, height: 56, rx: 13 }, g);
+  const ig = {};
+  icons.forEach(k => { ig[k] = glyph(g, k); ig[k].setAttribute('transform', 'translate(27,0)'); });
+  const tx = txt(g, name, { x: 50, y: 10, size, mono: true });
+  const w = Math.ceil(50 + tx.getComputedTextLength() + 22);
+  rect.setAttribute('width', w);
+  return {
+    g, w, rect, tx, ig,
+    // x,y = left edge, vertical middle
+    set(o) {
+      const s = o.scale == null ? 1 : o.scale;
+      const op = o.op == null ? 1 : o.op;
+      if (op <= 0.001) { g.setAttribute('display', 'none'); return; }
+      g.removeAttribute('display');
+      g.setAttribute('transform', `translate(${fmt(o.x + w / 2)},${fmt(o.y)}) rotate(${fmt(o.rot || 0)}) scale(${fmt(s)}) translate(${-w / 2},0)`);
+      g.setAttribute('opacity', fmt(op));
+      const a = STYLE[o.from || 'plain'], b = STYLE[o.to || o.from || 'plain'], m = o.mix || 0;
+      set(rect, { fill: mix(a.fill, b.fill, m), stroke: mix(a.stroke, b.stroke, m), 'stroke-width': L(a.sw, b.sw, m) });
+      rect.setAttribute('stroke-dasharray', o.dash ? '7 6' : 'none');
+      const ink = mix(a.ink, b.ink, m);
+      tx.setAttribute('fill', ink);
+      const iconA = o.icon || icons[0], iconB = o.icon2 || iconA;
+      for (const k in ig) {
+        const v = k === iconA && k === iconB ? 1 : k === iconA ? 1 - m : k === iconB ? m : 0;
+        ig[k].setAttribute('opacity', fmt(v));
+        ig[k].setAttribute('stroke', ink);
+      }
+    }
+  };
+}
+
+// ---------- arrows ----------
+function makeArrow(parent, color, o = {}) {
+  const g = el('g', {}, parent);
+  const p = el('path', { fill: 'none', stroke: color, 'stroke-width': o.width || 3, 'stroke-linecap': 'round', 'stroke-dasharray': o.dash || '11 9' }, g);
+  const h = el('path', { fill: color }, g);
+  return {
+    g, set(x1, y1, x2, y2, frac, op, t) {
+      if (frac <= 0.001 || op <= 0.001) { g.setAttribute('display', 'none'); return; }
+      g.removeAttribute('display');
+      g.setAttribute('opacity', fmt(op));
+      const ex = L(x1, x2, frac), ey = L(y1, y2, frac);
+      const dx = ex - x1, dy = ey - y1, len = Math.hypot(dx, dy) || 1, ux = dx / len, uy = dy / len;
+      const hl = Math.min(16, len * .6);
+      const bx = ex - ux * hl, by = ey - uy * hl;
+      p.setAttribute('d', `M${fmt(x1)},${fmt(y1)} L${fmt(bx)},${fmt(by)}`);
+      p.setAttribute('stroke-dashoffset', o.march ? fmt(-t * 22) : 0);
+      if (o.head === false) { h.setAttribute('d', ''); p.setAttribute('d', `M${fmt(x1)},${fmt(y1)} L${fmt(ex)},${fmt(ey)}`); return; }
+      const nx = -uy, ny = ux;
+      h.setAttribute('d', `M${fmt(ex)},${fmt(ey)} L${fmt(bx + nx * 8)},${fmt(by + ny * 8)} L${fmt(bx - nx * 8)},${fmt(by - ny * 8)} Z`);
+    }
+  };
+}
+
+// ---------- windows ----------
+function makeWindow(parent, o = {}) {
+  const g = el('g', {}, parent);
+  const body = el('rect', { rx: 18, fill: o.dark ? C.term : C.white, stroke: o.dark ? 'none' : C.line, 'stroke-width': 1.5, filter: 'url(#shadow)' }, g);
+  const bar = el('path', { fill: o.dark ? C.termBar : C.panel }, g);
+  const sep = el('line', { stroke: o.dark ? '#323A47' : '#E3E7EC', 'stroke-width': 1.5 }, g);
+  const dots = [0, 1, 2].map(() => el('circle', { r: 7, fill: o.dark ? '#4A5361' : '#D6DBE2' }, g));
+  const title = el('g', {}, g);
+  const tparts = [];
+  (o.title || []).forEach(part => {
+    if (part.glyph) { const gg = glyph(title, part.glyph); gg.setAttribute('stroke', part.color); tparts.push({ el: gg, w: 30, glyph: true }); }
+    else { const t = txt(title, part.text, { size: part.size || 26, mono: part.mono, weight: part.weight || 600, fill: part.color || (o.dark ? C.termSub : C.ink) }); tparts.push({ el: t, w: t.getComputedTextLength() + (part.gap || 10) }); }
+  });
+  let cx = 0;
+  tparts.forEach(tp => { tp.el.setAttribute('transform', `translate(${fmt(tp.glyph ? cx + 12 : cx)},${tp.glyph ? -9 : 0})`); cx += tp.w; });
+  const content = el('g', {}, g);
+  return {
+    g, content, body, title,
+    set(x, y, w, h, op, s = 1) {
+      if (op <= 0.001) { g.setAttribute('display', 'none'); return; }
+      g.removeAttribute('display');
+      g.setAttribute('opacity', fmt(op));
+      g.setAttribute('transform', s === 1 ? '' : `translate(${fmt(x + w / 2)},${fmt(y + h / 2)}) scale(${fmt(s)}) translate(${fmt(-x - w / 2)},${fmt(-y - h / 2)})`);
+      set(body, { x: fmt(x), y: fmt(y), width: fmt(w), height: fmt(h) });
+      const bh = 60, r = 18;
+      bar.setAttribute('d', `M${x},${y + bh} V${y + r} Q${x},${y} ${x + r},${y} H${x + w - r} Q${x + w},${y} ${x + w},${y + r} V${y + bh} Z`);
+      set(sep, { x1: x, x2: x + w, y1: y + bh, y2: y + bh });
+      dots.forEach((d, i) => set(d, { cx: x + 28 + i * 22, cy: y + 30 }));
+      title.setAttribute('transform', `translate(${fmt(x + 104)},${fmt(y + 40)})`);
+      content.setAttribute('transform', `translate(${fmt(x)},${fmt(y)})`);
+    }
+  };
+}
+
+// ---------- devices ----------
+function makeLaptop(parent) {
+  const g = el('g', {}, parent);
+  el('rect', { x: -150, y: -125, width: 300, height: 192, rx: 14, fill: '#2B323D' }, g);
+  el('rect', { x: -139, y: -114, width: 278, height: 170, rx: 5, fill: 'url(#screen)' }, g);
+  el('rect', { x: -139, y: -114, width: 278, height: 12, rx: 3, fill: '#FFFFFF', opacity: .55 }, g);
+  el('rect', { x: -110, y: -86, width: 130, height: 90, rx: 6, fill: '#FFFFFF', opacity: .8 }, g);
+  el('rect', { x: -10, y: -60, width: 120, height: 92, rx: 6, fill: '#FFFFFF', opacity: .95 }, g);
+  el('path', { d: 'M-178,67 H178 Q176,86 160,88 H-160 Q-176,86 -178,67 Z', fill: 'url(#metal)' }, g);
+  el('rect', { x: -32, y: 67, width: 64, height: 6, rx: 3, fill: '#9CA5B2' }, g);
+  return g;
+}
+function makeMini(parent) {
+  const g = el('g', {}, parent);
+  el('rect', { x: -170, y: -125, width: 280, height: 178, rx: 12, fill: '#2B323D' }, g);
+  el('rect', { x: -159, y: -114, width: 258, height: 156, rx: 5, fill: 'url(#screen)' }, g);
+  el('rect', { x: -159, y: -114, width: 258, height: 12, rx: 3, fill: '#FFFFFF', opacity: .55 }, g);
+  el('rect', { x: -130, y: -84, width: 120, height: 84, rx: 6, fill: '#FFFFFF', opacity: .85 }, g);
+  el('path', { d: 'M-48,53 H8 L14,80 H-54 Z', fill: 'url(#metal)' }, g);
+  el('rect', { x: -78, y: 80, width: 116, height: 9, rx: 4, fill: '#B4BCC7' }, g);
+  el('rect', { x: 92, y: 50, width: 96, height: 39, rx: 11, fill: 'url(#metal)' }, g);
+  el('rect', { x: 92, y: 84, width: 96, height: 5, rx: 2, fill: '#9CA5B2' }, g);
+  el('circle', { cx: 104, cy: 70, r: 2.5, fill: '#7DD3A0' }, g);
+  return g;
+}
+function makeFolder(parent, label, s = 1) {
+  const g = el('g', {}, parent);
+  const f = el('g', { 'stroke-linejoin': 'round' }, g);
+  el('path', { d: 'M-58,-44 h38 l10,10 h66 q4,0 4,4 v6 h-118 z', fill: '#B8D3F4', stroke: C.blue, 'stroke-width': 2.5 }, f);
+  el('rect', { x: -60, y: -26, width: 120, height: 74, rx: 9, fill: C.blueF, stroke: C.blue, 'stroke-width': 2.5 }, f);
+  let lab = null;
+  if (label) lab = txt(g, label, { x: 0, y: 92, size: 28, mono: true, anchor: 'middle', fill: C.ink, weight: 500 });
+  return { g, f, lab };
+}
+function makeCloud(parent) {
+  const g = el('g', {}, parent);
+  const body = el('path', { d: 'M-122,72 A58,58 0 0 1 -112,-30 A78,78 0 0 1 28,-78 A66,66 0 0 1 128,-22 A50,50 0 0 1 118,72 Z', fill: C.blueT, stroke: C.blue, 'stroke-width': 3, 'stroke-linejoin': 'round' }, g);
+  const label = txt(g, 'iCloud', { x: 0, y: 14, size: 40, weight: 600, anchor: 'middle', fill: C.blueD });
+  const mini = el('g', { transform: 'translate(0,46) scale(.3)' }, g);
+  el('path', { d: 'M-58,-44 h38 l10,10 h66 q4,0 4,4 v6 h-118 z', fill: '#B8D3F4', stroke: C.blue, 'stroke-width': 6 }, mini);
+  el('rect', { x: -60, y: -26, width: 120, height: 74, rx: 9, fill: C.blueF, stroke: C.blue, 'stroke-width': 6 }, mini);
+  return { g, body, label, mini };
+}
+
+// ================= scene construction =================
+// ---- devices ----
+const laptop = makeLaptop(layers.devices);
+const laptopLabel = txt(layers.devices, "Alex's MacBook Pro", { size: 38, weight: 600 });
+const laptopLabelW = laptopLabel.getComputedTextLength();
+on(t => {
+  const [cx, cy, s] = kf(t, [[0, [960, 250, .92]], [5.0, [960, 250, 1]], [6.4, [200, 108, .5]]]);
+  const op = P(t, 0, .7, Ease.out);
+  laptop.setAttribute('transform', `translate(${fmt(cx)},${fmt(cy + (1 - op) * 20)}) scale(${fmt(s)})`);
+  laptop.setAttribute('opacity', fmt(op));
+  // label: below in the opening shot, to the right afterwards
+  const [lx, ly, ls] = kf(t, [[5.0, [960 - laptopLabelW / 2, 405, 1]], [6.4, [318, 122, .9]]]);
+  laptopLabel.setAttribute('transform', `translate(${fmt(lx)},${fmt(ly)}) scale(${fmt(ls)})`);
+  laptopLabel.setAttribute('opacity', fmt(P(t, .3, 1, Ease.out)));
+});
+
+const mini = makeMini(layers.devices);
+const miniLabel = txt(layers.devices, 'Mac mini', { x: 1580, y: 112, size: 34, weight: 600, anchor: 'end' });
+const miniSub = el('g', {}, layers.devices);
+const miniSubT = txt(miniSub, 'Signed in to the same iCloud account', { x: 1580, y: 156, size: 26, anchor: 'end', fill: C.sub });
+on(t => {
+  const op = P(t, 17.9, 18.9, Ease.out);
+  mini.setAttribute('transform', `translate(${fmt(1712 + (1 - op) * 80)},108) scale(.5)`);
+  mini.setAttribute('opacity', fmt(op));
+  miniLabel.setAttribute('opacity', fmt(P(t, 18.2, 18.9, Ease.out)));
+  miniSub.setAttribute('opacity', fmt(P(t, 18.5, 19.2, Ease.out) * (1 - .0 * P(t, 24, 25))));
+});
+
+// ---- cloud and folders ----
+const F1pos = [710, 500], F2pos = [1210, 500], CLOUD = [960, 206];
+const cloud = makeCloud(layers.devices);
+const syncArcs = el('path', { d: 'M710,448 Q730,240 836,226 M1084,226 Q1190,240 1210,448', fill: 'none', stroke: C.blue, 'stroke-width': 3, 'stroke-dasharray': '2 9', 'stroke-linecap': 'round' }, layers.devices);
+on(t => syncArcs.setAttribute('opacity', fmt(.55 * P(t, 19.8, 20.4))));
+const F1 = makeFolder(layers.devices, 'homedir');
+const F2 = makeFolder(layers.devices, 'homedir');
+let cloudGlow = 0, f1Bump = 0, f2Bump = 0; // set by pulses each frame
+on(t => {
+  const op = P(t, 16.6, 17.4, Ease.out), s = L(.7, 1, P(t, 16.6, 17.5, Ease.back));
+  cloud.g.setAttribute('transform', `translate(${CLOUD[0]},${CLOUD[1]}) scale(${fmt(s * (1 + .04 * cloudGlow))})`);
+  cloud.g.setAttribute('opacity', fmt(op));
+  cloud.mini.setAttribute('opacity', fmt(P(t, 18.2, 18.5)));
+  cloud.body.setAttribute('fill', mix(C.blueT, '#C6DCFA', cloudGlow));
+  const f1 = P(t, 16.1, 16.9, Ease.back);
+  F1.g.setAttribute('transform', `translate(${F1pos[0]},${F1pos[1]}) scale(${fmt(L(.5, 1, f1) * (1 + .08 * f1Bump))})`);
+  F1.g.setAttribute('opacity', fmt(P(t, 16.1, 16.6)));
+  const f2 = P(t, 19.6, 20.2, Ease.back);
+  F2.g.setAttribute('transform', `translate(${F2pos[0]},${F2pos[1]}) scale(${fmt(L(.5, 1, f2) * (1 + .08 * f2Bump))})`);
+  F2.g.setAttribute('opacity', fmt(P(t, 19.6, 19.9)));
+});
+
+// ---- home window (MacBook) ----
+const W1 = makeWindow(layers.windows, { title: [{ text: '~', mono: true, size: 28, gap: 14 }, { text: 'home folder', weight: 600 }] });
+on(t => {
+  const r = kf(t, [[0, [160, 450, 1600, 410]], [5.0, [160, 450, 1600, 410]], [6.4, [80, 200, 820, 660]], [15.5, [80, 200, 820, 660]], [16.9, [80, 280, 480, 540]]]);
+  const op = P(t, .5, 1.2, Ease.out) * (1 - P(t, 24.0, 24.5));
+  W1.set(r[0], r[1], r[2], r[3], op);
+});
+// store window
+const WS = makeWindow(layers.windows, { title: [{ glyph: 'folder', color: C.blue }, { text: 'Documents/homedir', mono: true, size: 28, weight: 500 }] });
+on(t => {
+  const r = kf(t, [[15.5, [1020, 200, 820, 660]], [16.6, [650, 452, 120, 96]]]);
+  const op = P(t, 6.0, 6.6, Ease.out) * (1 - P(t, 15.9, 16.4));
+  WS.set(r[0], r[1], r[2], r[3], op);
+  WS.title.setAttribute('opacity', fmt(1 - P(t, 15.5, 15.8)));
+});
+// home window (Mac mini)
+const W2 = makeWindow(layers.windows, { title: [{ text: '~', mono: true, size: 28, gap: 14 }, { text: 'home folder', weight: 600 }] });
+on(t => { W2.set(1360, 280, 480, 540, P(t, 22.3, 22.9, Ease.out) * (1 - P(t, 24.0, 24.5)), L(.96, 1, P(t, 22.3, 22.9))); });
+
+// ---- the files ----
+const ITEMS = [
+  { h: '.zshrc', s: 'zshrc', kind: 'link', icon: 'page', sc: [380, 575, -4] },
+  { h: '.config/fish', s: 'config/fish', kind: 'link', icon: 'folder', sc: [820, 560, 3] },
+  { h: '.ssh/config', s: 'ssh/config', kind: 'link', icon: 'page', sc: [600, 720, 2] },
+  { h: '.claude/CLAUDE.md', s: 'claude/CLAUDE.md', kind: 'link', icon: 'page', sc: [1090, 700, -3] },
+  { h: '.gitconfig', s: 'copies/gitconfig', kind: 'copy', icon: 'page', sc: [1330, 575, -2] },
+  { h: '.ssh/id_ed25519', s: '', kind: 'key', icon: 'page', sc: [1450, 735, 3] }
+];
+const FLY = [6.7, 7.2, 7.7, 8.2]; // link moves
+const rowS2 = i => 300 + i * 90, rowS3 = i => 390 + i * 76;
+const arrowsL = [], arrowsR = [];
+ITEMS.forEach((it, i) => {
+  const icons = it.kind === 'key' ? [it.icon, 'lock'] : [it.icon, 'link'];
+  const home = makeChip(layers.chips, it.h, icons);
+  it.home = home;
+  let fly = null, store = null, arr = null, miniChip = null, arrR = null;
+  if (it.kind === 'link' || it.kind === 'copy') {
+    fly = makeChip(layers.chips, it.h, [it.icon, 'copy']);
+    store = makeChip(layers.chips, it.s, it.kind === 'copy' ? ['copy'] : [it.icon]);
+    arr = it.kind === 'link' ? makeArrow(layers.arrows, C.green, { march: true }) : makeArrow(layers.arrows, C.amber, { dash: '3 8', width: 3.5 });
+    miniChip = makeChip(layers.chips, it.h, it.kind === 'link' ? ['link'] : [it.icon]);
+    arrR = it.kind === 'link' ? makeArrow(layers.arrows, C.green, { march: true }) : makeArrow(layers.arrows, C.amber, { dash: '3 8', width: 3.5 });
+  }
+  const tf = it.kind === 'link' ? FLY[i] : 13.0;
+  on(t => {
+    // home chip position
+    const appear = P(t, 1.0 + i * .22, 1.6 + i * .22, Ease.out);
+    const st = Math.min(i * .07, .3);
+    const p12 = P(t, 5.0 + st, 6.4 + st), p23 = P(t, 15.5, 16.9);
+    const sx = it.sc[0] - home.w / 2, sy = it.sc[1];
+    let x = L(L(sx, 112, p12), 104, p23), y = L(L(sy, rowS2(i), p12), rowS3(i), p23);
+    const rot = it.sc[2] * (1 - p12);
+    y += (1 - appear) * -18;
+    const fade = 1 - P(t, 24.0, 24.5);
+    let o = { x, y, rot, op: appear * fade, icon: it.icon };
+    if (it.kind === 'link') {
+      const gone = P(t, tf, tf + .25), back = P(t, tf + .7, tf + 1.1);
+      if (back > 0) Object.assign(o, { from: 'ghost', to: 'link', mix: back, icon: it.icon, icon2: 'link', dash: back < .5 });
+      else Object.assign(o, { from: 'plain', to: 'ghost', mix: gone, dash: gone > .5 });
+    } else if (it.kind === 'key') {
+      Object.assign(o, { from: 'plain', to: 'key', mix: P(t, 9.0, 9.5), icon2: 'lock' });
+    }
+    home.set(o);
+    const hx = x + home.w, hy = y;
+    if (!fly) return;
+    // the moving file (link) or the snapshot (copy)
+    const pf = P(t, tf, tf + .9);
+    const sxS = L(1052, F1pos[0] - store.w / 2, p23), syS = L(rowS2(i), F1pos[1], p23);
+    const arc = Math.sin(pf * Math.PI) * -46;
+    if (t >= tf && t < tf + 1.2) {
+      fly.set({ x: L(x, 1052, pf), y: L(y, rowS2(i), pf) + arc, op: 1 - P(t, tf + .85, tf + 1.1), scale: 1 + .06 * Math.sin(pf * Math.PI),
+        from: it.kind === 'copy' ? 'copy' : 'plain', icon: it.kind === 'copy' ? 'copy' : it.icon });
+    } else fly.set({ op: 0 });
+    const sOp = P(t, tf + .8, tf + 1.1) * (1 - P(t, 15.9, 16.5));
+    store.set({ x: sxS, y: syS, op: sOp, scale: L(1, .25, p23), from: it.kind === 'copy' ? 'copy' : 'store', icon: it.kind === 'copy' ? 'copy' : it.icon });
+    // arrow home -> store (S2), home -> folder (S3)
+    const draw = P(t, tf + .9, tf + 1.4, Ease.out);
+    const ax1 = it.kind === 'copy' ? L(copyNoteEnd(), hx + 12, p23) : hx + 12;
+    const ax2 = L(1040, F1pos[0] - 66, p23), ay2 = L(rowS2(i), F1pos[1] - 18 + i * 9, p23);
+    arr.set(ax1, hy, ax2, ay2, draw, fade, t);
+    // ---- Mac mini side (after restore) ----
+    const ti = 22.6 + i * .16;
+    const pm = P(t, ti, ti + .6);
+    const mx = L(F2pos[0] - miniChip.w / 2, 1384, pm), my = L(F2pos[1], rowS3(i), pm);
+    miniChip.set({ x: mx, y: my, scale: L(.3, 1, pm), op: P(t, ti, ti + .2) * fade,
+      from: it.kind === 'link' ? 'link' : 'plain', icon: it.kind === 'link' ? 'link' : it.icon });
+    const dr = P(t, ti + .6, ti + 1.0, Ease.out);
+    if (it.kind === 'link') arrR.set(1384 - 12, rowS3(i), F2pos[0] + 66, F2pos[1] - 18 + i * 9, dr, fade, t);
+    else arrR.set(F2pos[0] + 66, F2pos[1] - 18 + i * 9, 1384 - 12, rowS3(i), dr, fade, t);
+  });
+});
+// notes beside .gitconfig and the private key
+const copyNote = txt(layers.chips, 'git rewrites this file itself', { size: 26, fill: C.amberD, weight: 500 });
+const copyNoteW = copyNote.getComputedTextLength();
+function copyNoteEnd() { return 112 + ITEMS[4].home.w + 24 + copyNoteW + 14; }
+const keyNote = el('g', {}, layers.chips);
+txt(keyNote, 'private key: stays on this Mac', { size: 26, fill: C.redD, weight: 500 });
+on(t => {
+  copyNote.setAttribute('transform', `translate(${112 + ITEMS[4].home.w + 24},${rowS2(4) + 9})`);
+  copyNote.setAttribute('opacity', fmt(vis(t, 12.4, 15.8)));
+  keyNote.setAttribute('transform', `translate(${112 + ITEMS[5].home.w + 24},${rowS2(5) + 9})`);
+  keyNote.setAttribute('opacity', fmt(vis(t, 9.1, 15.8)));
+});
+// S1: the other dotfiles, faint
+const GHOSTS = [['.vimrc', 1590, 605], ['.tmux.conf', 270, 690], ['.npmrc', 1220, 820], ['.inputrc', 820, 825],
+  ['.config/starship.toml', 330, 820], ['.editorconfig', 1600, 822], ['.hushlogin', 1090, 600], ['.config/gh', 860, 668]];
+GHOSTS.forEach(([n, x, y], i) => {
+  const e = txt(layers.chips, n, { x, y, size: 26, mono: true, anchor: 'middle', fill: C.faint });
+  on(t => e.setAttribute('opacity', fmt(.75 * P(t, 1.8 + i * .15, 2.4 + i * .15) * (1 - P(t, 4.9, 5.5)))));
+});
+
+// ---- restore terminal on the Mac mini ----
+const TR = makeWindow(layers.over, { dark: true, title: [{ text: 'Terminal on the Mac mini', weight: 500 }] });
+const trCmd = 'bash ~/Documents/homedir/_homedir/homedir restore';
+const trL1 = txt(TR.content, '', { x: 34, y: 112, size: 26, mono: true, fill: C.termText });
+const trPrompt = el('tspan', { fill: C.termSub }, trL1); trPrompt.textContent = '~ % ';
+const trTyped = el('tspan', {}, trL1);
+const trL2 = txt(TR.content, '', { x: 34, y: 158, size: 26, mono: true, fill: C.termText });
+const trOk1 = el('tspan', { fill: '#58D08C' }, trL2); trOk1.textContent = 'linked 4';
+const trOk2 = el('tspan', { fill: C.termSub }, trL2); trOk2.textContent = ', ';
+const trOk3 = el('tspan', { fill: '#F2B64C' }, trL2); trOk3.textContent = 'copied 1 snapshot';
+const trCaret = el('rect', { width: 14, height: 30, fill: C.termText }, TR.content);
+on(t => {
+  const op = P(t, 19.9, 20.3, Ease.out) * (1 - P(t, 22.3, 22.8));
+  TR.set(740, 660, 1100, 196, op, L(.97, 1, P(t, 19.9, 20.3)));
+  const n = Math.floor(P(t, 20.4, 21.5, Ease.lin) * trCmd.length);
+  trTyped.textContent = trCmd.slice(0, n);
+  trL2.setAttribute('opacity', fmt(P(t, 21.8, 22.0)));
+  const w = trL1.getComputedTextLength();
+  set(trCaret, { x: fmt(34 + w + 2), y: 88, opacity: t < 21.6 && Math.floor(t * 2.5) % 2 === 0 || (t > 20.4 && t < 21.5) ? 1 : 0 });
+});
+
+// ---- the moving folder in S3 (up to iCloud, down to the Mac mini) ----
+const ghostFolder = makeFolder(layers.pulses, null);
+on(t => {
+  let x, y, s, op = 0;
+  if (t > 17.4 && t < 18.5) { const p = P(t, 17.4, 18.4); x = qb(F1pos[0], 720, 900, p); y = qb(F1pos[1], 240, 230, p); s = L(1, .35, p); op = 1 - P(t, 18.3, 18.45); }
+  else if (t > 18.8 && t < 19.9) { const p = P(t, 18.8, 19.8); x = qb(1020, 1200, F2pos[0], p); y = qb(230, 240, F2pos[1], p); s = L(.35, 1, p); op = P(t, 18.8, 18.95) * (1 - P(t, 19.75, 19.9)); }
+  if (op <= 0) { ghostFolder.g.setAttribute('display', 'none'); return; }
+  ghostFolder.g.removeAttribute('display');
+  ghostFolder.g.setAttribute('transform', `translate(${fmt(x)},${fmt(y)}) scale(${fmt(s)})`);
+  ghostFolder.g.setAttribute('opacity', fmt(op));
+});
+function qb(a, b, c, p) { return (1 - p) * (1 - p) * a + 2 * (1 - p) * p * b + p * p * c; }
+
+// ================= S4/S5: editors and terminals =================
+function makeEditor(x, y) {
+  const w = makeWindow(layers.windows, { title: [{ glyph: 'link', color: C.green }, { text: '~/.zshrc', mono: true, size: 26, weight: 500 }] });
+  const lines = el('g', {}, w.content);
+  const hl = el('rect', { rx: 5, height: 36, fill: '#CFE3FB' }, lines);
+  const flash = el('rect', { x: 18, width: 504, rx: 6, height: 132, y: 70, fill: C.greenT, opacity: 0 }, lines);
+  const l1 = txt(lines, 'export EDITOR=vim', { x: 32, y: 118, size: 26, mono: true });
+  const l2 = txt(lines, '', { x: 32, y: 164, size: 26, mono: true });
+  const pre = el('tspan', {}, l2); pre.textContent = "PROMPT='%F{";
+  const word = el('tspan', { 'font-weight': 600 }, l2);
+  const post = el('tspan', {}, l2); post.textContent = "}%~ %#%f '";
+  const l3 = txt(lines, '', { x: 32, y: 210, size: 26, mono: true });
+  const caret = el('rect', { width: 3, height: 32, fill: C.ink }, lines);
+  const badNote = txt(w.content, 'emptied by mistake', { x: 270, y: 168, size: 28, anchor: 'middle', fill: C.redD, weight: 600 });
+  const saved = txt(w.content, 'Saved', { x: 514, y: 40, size: 24, anchor: 'end', fill: C.sub, weight: 500 });
+  const preW = (() => { word.textContent = ''; post.textContent = ''; const v = l2.getComputedTextLength(); post.textContent = "}%~ %#%f '"; return v; })();
+  const charW = (() => { const v = l1.getComputedTextLength() / 'export EDITOR=vim'.length; return v; })();
+  return { w, x, y, lines, hl, flash, l1, l2, l3, word, caret, saved, preW, charW, badNote };
+}
+const E1 = makeEditor(80, 280), E2 = makeEditor(1300, 280);
+const T1 = makeWindow(layers.windows, { dark: true, title: [{ text: 'Terminal', weight: 500 }] });
+const T2 = makeWindow(layers.windows, { dark: true, title: [{ text: 'Terminal', weight: 500 }] });
+function termLines(T) {
+  const mk = (y) => { const e = txt(T.content, '', { x: 30, y, size: 26, mono: true, fill: C.termText }); return e; };
+  const a = mk(112), b = mk(156), c = mk(200);
+  const ap = el('tspan', { fill: C.cyan, 'font-weight': 600 }, a); ap.textContent = '~/projects %';
+  const ac = el('tspan', {}, a); ac.textContent = ' ls';
+  b.setAttribute('fill', C.termSub); b.textContent = 'notes  site  tools';
+  const cp = el('tspan', { fill: C.magenta, 'font-weight': 600 }, c); cp.textContent = '~/projects %';
+  const cc = el('tspan', { fill: C.termSub }, c); cc.textContent = '   (new window)';
+  const caret = el('rect', { width: 14, height: 30, fill: C.termText }, T.content);
+  return { a, b, c, caret };
+}
+const TL1 = termLines(T1), TL2 = termLines(T2);
+// link connectors: the open file is a link into the homedir folder
+const conn1 = makeArrow(layers.arrows, C.green, { march: true });
+const conn2 = makeArrow(layers.arrows, C.green, { march: true });
+const C1 = [626, 318, 662, 452], C2 = [1294, 318, 1258, 452];
+
+// colour-word state of line 2 on each Mac
+const ALIAS = "alias gs='git status'";
+function editorState(E, t, who) {
+  const s = { word: 'cyan', sel: 0, caretAt: null, l3: '', l3n: 0, gone: 0, bad: 0, flash: 0, saved: 0 };
+  if (who === 1) {
+    if (t >= 25.5) s.sel = P(t, 25.5, 25.8, Ease.lin);
+    if (t >= 25.9) { s.sel = 0; const n = Math.floor(P(t, 25.9, 26.5, Ease.lin) * 7); s.word = 'magenta'.slice(0, n); }
+    if (t >= 25.3 && t < 26.8) s.caretAt = 'word';
+    s.saved = vis(t, 26.6, 27.8);
+    if (t >= 33.25) { s.l3 = ALIAS; s.flash = Math.max(s.flash, 1 - P(t, 33.25, 34.0)); }
+    // the mistake
+    if (t >= 34.4 && t < 35.0) s.sel = 2; // everything selected (red)
+    s.gone = P(t, 35.0, 35.15) * (1 - P(t, 47.8, 48.0));
+    s.bad = P(t, 35.0, 35.3) * (1 - P(t, 47.8, 48.1));
+    if (t >= 35.0 && t < 47.8) s.caretAt = 'start';
+    if (t >= 35.05 && t < 36.2) s.saved = vis(t, 35.05, 36.2);
+    if (t >= 47.8) s.flash = 1 - P(t, 47.8, 48.8);
+  } else {
+    s.word = t >= 29.15 ? 'magenta' : 'cyan';
+    s.flash = t >= 29.15 && t < 30 ? 1 - P(t, 29.15, 30.0) : 0;
+    if (t >= 29.6) { s.l3n = Math.floor(P(t, 29.8, 30.6, Ease.lin) * ALIAS.length); s.l3 = ALIAS.slice(0, s.l3n); }
+    if (t >= 29.6 && t < 30.8) s.caretAt = 'l3';
+    s.saved = vis(t, 30.7, 31.8);
+    s.gone = P(t, 37.65, 37.8) * (1 - P(t, 49.45, 49.6));
+    s.bad = P(t, 37.65, 37.95) * (1 - P(t, 49.45, 49.7));
+    if (t >= 49.45) s.flash = 1 - P(t, 49.45, 50.1);
+  }
+  return s;
+}
+function drawEditor(E, t, who) {
+  const op = P(t, 24.3, 25.0, Ease.out);
+  const s = editorState(E, t, who);
+  E.w.set(E.x, E.y - (1 - op) * 24, 540, 250, op);
+  E.w.body.setAttribute('stroke', mix(C.line, C.red, s.bad));
+  E.w.body.setAttribute('stroke-width', L(1.5, 4, s.bad));
+  E.word.textContent = s.word;
+  E.word.setAttribute('fill', s.word.startsWith('m') ? '#B8337E' : '#0B8AA0');
+  E.l3.textContent = s.l3;
+  E.lines.setAttribute('opacity', 1);
+  [E.l1, E.l2, E.l3].forEach(l => l.setAttribute('opacity', fmt(1 - s.gone)));
+  E.flash.setAttribute('opacity', fmt(.9 * s.flash * (1 - s.gone)));
+  E.flash.setAttribute('fill', who === 1 && t > 40 ? C.greenT : (who === 2 && t > 40 ? C.greenT : '#FBE3F0'));
+  if (who === 1 && t > 33 && t < 34.5) E.flash.setAttribute('fill', '#E3EEFC');
+  // selection highlight
+  if (s.sel > 0 && s.sel <= 1) {
+    set(E.hl, { x: fmt(32 + E.preW - 2), y: 137, width: fmt(4 + 4 * E.charW * s.sel), height: 36, fill: '#CFE3FB', opacity: 1 });
+  } else if (s.sel === 2) {
+    set(E.hl, { x: 26, y: 90, width: 470, height: 130, fill: '#F8CFCF', opacity: 1 });
+  } else E.hl.setAttribute('opacity', 0);
+  // caret
+  const blink = Math.floor(t * 2.5) % 2 === 0;
+  if (s.caretAt) {
+    let cx = 34, cy = 138;
+    if (s.caretAt === 'word') cx = 32 + E.preW + E.charW * s.word.length + 1;
+    if (s.caretAt === 'l3') { cx = 32 + E.charW * s.l3.length + 1; cy = 184; }
+    if (s.caretAt === 'start') { cx = 33; cy = 92; }
+    set(E.caret, { x: fmt(cx), y: cy, opacity: blink || s.caretAt === 'word' || (s.caretAt === 'l3' && t > 29.8 && t < 30.6) ? 1 : 0 });
+  } else E.caret.setAttribute('opacity', 0);
+  E.saved.setAttribute('opacity', fmt(s.saved));
+  E.badNote.setAttribute('opacity', fmt(clamp((s.bad - .5) * 2)));
+  return op;
+}
+function drawTerm(T, TL, t, x, who) {
+  const op = P(t, 24.5, 25.1, Ease.out) * (1 - P(t, 34.0, 34.5));
+  T.set(x, 560 - (1 - op) * 24, 540, 250, op);
+  const newAt = who === 1 ? 26.8 : 29.4;
+  TL.c.setAttribute('opacity', fmt(P(t, newAt, newAt + .25)));
+  const blink = Math.floor(t * 2.5) % 2 === 0;
+  if (t < newAt) set(TL.caret, { x: fmt(30 + TL.a.getComputedTextLength() + 4), y: 88, opacity: 0 });
+  else TL.caret.setAttribute('opacity', 0);
+}
+on(t => {
+  const o1 = drawEditor(E1, t, 1), o2 = drawEditor(E2, t, 2);
+  drawTerm(T1, TL1, t, 80, 1); drawTerm(T2, TL2, t, 1300, 2);
+  conn1.set(C1[0], C1[1], C1[2], C1[3], P(t, 25.0, 25.5, Ease.out), o1, t);
+  conn2.set(C2[0], C2[1], C2[2], C2[3], P(t, 25.0, 25.5, Ease.out), o2, t);
+});
+
+// ================= pulses =================
+const ROUTES = {
+  A: [[626, 318], [644, 385], [662, 452]],          // MacBook editor -> MacBook folder (link)
+  B: [[710, 448], [730, 240], [836, 226]],          // MacBook folder -> iCloud
+  M: [[836, 226], [960, 252], [1084, 226]],              // across iCloud
+  Cc: [[1084, 226], [1190, 240], [1210, 448]],      // iCloud -> Mac mini folder
+  D: [[1258, 452], [1276, 385], [1294, 318]]        // Mac mini folder -> Mac mini editor (link)
+};
+const pulseG = el('g', {}, layers.pulses);
+const trail = el('path', { fill: 'none', 'stroke-width': 6, 'stroke-linecap': 'round' }, pulseG);
+const halo = el('circle', { r: 26, filter: 'url(#glow)' }, pulseG);
+const dot = el('circle', { r: 11, stroke: '#fff', 'stroke-width': 3 }, pulseG);
+// a journey: list of [route, reversed, t0, t1, colour]
+function journey(t0, dir, color, linkColor, startAtFolder) {
+  const segs = [];
+  let tt = t0;
+  const seq = dir > 0 ? [['A', 0, .4, linkColor], ['B', 0, .7, color], ['M', 0, .25, color], ['Cc', 0, .7, color], ['D', 0, .4, linkColor]]
+                      : [['D', 1, .4, linkColor], ['Cc', 1, .7, color], ['M', 1, .25, color], ['B', 1, .7, color], ['A', 1, .4, linkColor]];
+  seq.forEach(([r, rev, d, c], i) => { if (startAtFolder && i === 0) return; segs.push([r, rev, tt, tt + d, c]); tt += d; });
+  return segs;
+}
+const JOURNEYS = [
+  ...journey(26.7, 1, C.blue, C.green),
+  ...journey(30.8, -1, C.blue, C.green),
+  ...journey(35.2, 1, C.red, C.red),
+  ...journey(47.4, 1, C.blue, C.green, true)
+];
+// extra: restored file in S5 goes F1 -> E1 at the same time
+const SIDE = [['A', 1, 47.4, 47.8, C.green]];
+const sideDot = el('circle', { r: 10, stroke: '#fff', 'stroke-width': 3 }, pulseG);
+function routePoint(r, rev, p) { const R = ROUTES[r]; const q = rev ? 1 - p : p; return [qb(R[0][0], R[1][0], R[2][0], q), qb(R[0][1], R[1][1], R[2][1], q)]; }
+on(t => {
+  cloudGlow = 0; f1Bump = 0; f2Bump = 0;
+  // folder / cloud bumps on arrival
+  JOURNEYS.forEach(([r, rev, a, b]) => {
+    const near = x => Math.max(0, 1 - Math.abs(t - x) / .25);
+    if (r === 'M') cloudGlow = Math.max(cloudGlow, Math.max(0, 1 - Math.abs(t - (a + b) / 2) / .35));
+    if (r === 'B') { cloudGlow = Math.max(cloudGlow, near(rev ? b : b)); if (rev) f1Bump = Math.max(f1Bump, near(b)); }
+    if (r === 'Cc') { if (!rev) f2Bump = Math.max(f2Bump, near(b)); else cloudGlow = Math.max(cloudGlow, near(b)); }
+    if (r === 'A' && !rev) f1Bump = Math.max(f1Bump, near(b));
+    if (r === 'D' && rev) f2Bump = Math.max(f2Bump, near(b));
+  });
+  // S3 folder trip glows too
+  cloudGlow = Math.max(cloudGlow, Math.max(0, 1 - Math.abs(t - 18.4) / .3));
+  f1Bump = Math.max(f1Bump, Math.max(0, 1 - Math.abs(t - 47.4) / .25));
+  const cur = JOURNEYS.find(([, , a, b]) => t >= a && t <= b);
+  if (!cur) { pulseG.setAttribute('display', 'none'); return; }
+  pulseG.removeAttribute('display');
+  const [r, rev, a, b, color] = cur;
+  const p = P(t, a, b, Ease.io);
+  const [x, y] = routePoint(r, rev, p);
+  set(dot, { cx: fmt(x), cy: fmt(y), fill: color });
+  set(halo, { cx: fmt(x), cy: fmt(y), fill: color, opacity: .45 });
+  // trail: sample behind the dot
+  let d = '';
+  for (let k = 0; k <= 12; k++) { const q = Math.max(0, p - .35 * k / 12); const [qx, qy] = routePoint(r, rev, q); d += (k ? 'L' : 'M') + fmt(qx) + ',' + fmt(qy); }
+  set(trail, { d, stroke: color, opacity: .35 });
+  const s = SIDE.find(([, , a2, b2]) => t >= a2 && t <= b2);
+  if (s) { const [sx, sy] = routePoint(s[0], s[1], P(t, s[2], s[3])); set(sideDot, { cx: fmt(sx), cy: fmt(sy), fill: s[4], opacity: 1 }); }
+  else sideDot.setAttribute('opacity', 0);
+});
+
+// ================= S5: backups shelf =================
+const SH = el('g', {}, layers.shelf);
+const shelfBody = el('rect', { x: 80, y: 640, width: 1760, height: 220, rx: 18, fill: C.white, stroke: C.line, 'stroke-width': 1.5, filter: 'url(#shadow)' }, SH);
+const shTitle = el('g', { transform: 'translate(112,694)' }, SH);
+const shG = glyph(shTitle, 'box'); shG.setAttribute('stroke', C.purple); shG.setAttribute('transform', 'translate(14,-9)');
+txt(shTitle, 'homedir/backups', { x: 42, y: 0, size: 28, mono: true, weight: 600, fill: C.purpleD });
+txt(SH, 'one per day', { x: 112, y: 742, size: 26, fill: C.sub });
+const AX = 792;
+function dx(d) {
+  if (d <= 6) return 1740 - 64 * d;
+  const A = [[7, 1290], [14, 1150], [30, 930], [60, 690], [90, 450]];
+  for (let i = 1; i < A.length; i++) if (d <= A[i][0]) { const [d0, x0] = A[i - 1], [d1, x1] = A[i]; return x0 + (x1 - x0) * (d - d0) / (d1 - d0); }
+  return 450;
+}
+el('line', { x1: 430, x2: 1776, y1: AX, y2: AX, stroke: '#C9D0DA', 'stroke-width': 2 }, SH);
+[[0, 'today'], [14, '14'], [30, '30'], [60, '60'], [90, '90 days ago']].forEach(([d, s]) => {
+  el('line', { x1: dx(d), x2: dx(d), y1: AX, y2: AX + 8, stroke: '#C9D0DA', 'stroke-width': 2 }, SH);
+  txt(SH, s, { x: dx(d), y: AX + 40, size: 26, anchor: 'middle', fill: C.sub });
+});
+const KEEP = new Set([0, 1, 2, 3, 4, 5, 6, 14, 30, 60, 90]);
+const bars = [], tars = {};
+for (let d = 90; d >= 0; d--) {
+  const b = el('rect', { width: d <= 6 ? 10 : 5, height: 40, rx: 2, fill: C.purple }, SH);
+  bars.push([d, b]);
+  if (KEEP.has(d)) {
+    const g = el('g', {}, SH);
+    el('rect', { x: -22, y: -50, width: 44, height: 50, rx: 6, fill: C.purpleT, stroke: C.purple, 'stroke-width': 2.5 }, g);
+    const lid = el('rect', { x: -25, y: -60, width: 50, height: 14, rx: 4, fill: '#D9CCF7', stroke: C.purple, 'stroke-width': 2.5 }, g);
+    el('line', { x1: -7, x2: 7, y1: -32, y2: -32, stroke: C.purple, 'stroke-width': 2.5, 'stroke-linecap': 'round' }, g);
+    tars[d] = { g, lid };
+  }
+}
+const last7 = el('g', {}, SH);
+el('path', { d: `M${dx(6) - 22},708 v-8 H${dx(0) + 22} v8`, fill: 'none', stroke: C.purple, 'stroke-width': 2 }, last7);
+txt(last7, 'last 7 days', { x: (dx(6) + dx(0)) / 2, y: 690, size: 26, anchor: 'middle', fill: C.purpleD, weight: 600 });
+// restored file
+const restoreChip = makeChip(layers.pulses, 'zshrc', ['page']);
+on(t => {
+  const op = P(t, 38.0, 38.6, Ease.out);
+  SH.setAttribute('opacity', fmt(op));
+  SH.setAttribute('transform', `translate(0,${fmt((1 - P(t, 38.0, 38.6, Ease.out)) * 30)})`);
+  SH.setAttribute('display', op > 0 ? 'inline' : 'none');
+  bars.forEach(([d, b]) => {
+    const ta = 38.6 + (90 - d) / 90 * 2.2;
+    const a = P(t, ta, ta + .2, Ease.out);
+    const pr = P(t, 41.6 + (90 - d) / 90 * .6, 42.3 + (90 - d) / 90 * .6);
+    const keep = KEEP.has(d);
+    set(b, { x: fmt(dx(d) - (d <= 6 ? 5 : 2.5)), y: fmt(AX - 40 * a + (keep ? 0 : pr * 14)), height: fmt(40 * a), opacity: fmt(keep ? .55 * (1 - pr) : .55 * (1 - pr)) });
+    if (keep) {
+      const tr = tars[d];
+      const s = P(t, 42.0 + (90 - d) / 90 * .6, 42.6 + (90 - d) / 90 * .6, Ease.back);
+      let y = AX, lid = 0;
+      if (d === 1) { y -= 44 * P(t, 45.9, 46.4); lid = P(t, 46.3, 46.6); }
+      tr.g.setAttribute('transform', `translate(${fmt(dx(d))},${fmt(y)}) scale(${fmt(Math.max(.001, s))})`);
+      tr.g.setAttribute('opacity', fmt(P(t, 42.0 + (90 - d) / 90 * .6, 42.2 + (90 - d) / 90 * .6)));
+      tr.lid.setAttribute('transform', `rotate(${fmt(-28 * lid)} -25 -53) translate(${fmt(-6 * lid)},${fmt(-10 * lid)})`);
+      if (d === 1) tr.g.querySelector('rect').setAttribute('stroke-width', fmt(2.5 + 1.5 * P(t, 45.9, 46.2)));
+    }
+  });
+  last7.setAttribute('opacity', fmt(P(t, 42.6, 43.1) * (1 - P(t, 45.7, 46.1))));
+  // restored file flies from the opened tar into the homedir folder
+  if (t > 46.4 && t < 47.6) {
+    const e = P(t, 46.4, 46.8, Ease.out), f = P(t, 46.8, 47.4);
+    const sx = dx(1) - restoreChip.w / 2, sy = AX - 70 - 40 * e;
+    const x = qb(sx, 1100, F1pos[0] - restoreChip.w / 2, f), y = qb(sy, 520, F1pos[1], f);
+    restoreChip.set({ x, y, scale: L(1, .45, f), op: P(t, 46.4, 46.55) * (1 - P(t, 47.3, 47.45)), from: 'backup', icon: 'page' });
+  } else restoreChip.set({ op: 0 });
+});
+
+// ================= captions =================
+const CAPS = [
+  [0.6, 4.9, 'Your setup lives in dozens of hidden files on one Mac.'],
+  [5.3, 8.6, 'Files you edit by hand move into one folder.'],
+  [8.8, 12.1, 'A link stays behind: the file moved, the name stayed.'],
+  [12.3, 15.9, 'A file its program rewrites can be kept\nas a snapshot copy instead.'],
+  [16.1, 20.0, 'iCloud carries the folder to every Mac\nsigned in to the same account.'],
+  [20.2, 24.0, 'A new Mac is set up with one command.'],
+  [24.3, 29.4, 'Edit on one Mac, and it is there on the others.'],
+  [29.6, 33.6, 'It works both ways.'],
+  [34.1, 38.0, 'iCloud keeps only the latest version,\nso a mistake syncs everywhere too.'],
+  [38.2, 41.5, 'Each day, a backup of the whole folder\nlands in homedir/backups.'],
+  [41.6, 45.8, 'It keeps the last 7 days, then one each\nat 14, 30, 60 and 90 days.'],
+  [45.9, 49.8, 'Open one, and the good file comes back.']
+];
+const capLayer = document.getElementById('captions');
+CAPS.forEach(([a, b, s]) => {
+  const g = el('g', {}, capLayer);
+  const lines = s.split('\n');
+  const lh = 62, y0 = 984 - (lines.length - 1) * lh / 2 + 4;
+  lines.forEach((ln, i) => txt(g, ln, { x: 960, y: y0 + i * lh, size: 50, weight: 600, anchor: 'middle', fill: C.ink, ls: '-0.3' }));
+  on(t => {
+    const v = vis(t, a, b, .3, .3);
+    g.setAttribute('opacity', fmt(v));
+    g.setAttribute('transform', `translate(0,${fmt((1 - P(t, a, a + .4, Ease.out)) * 14)})`);
+    g.setAttribute('display', v > 0 ? 'inline' : 'none');
+  });
+});
+
+// ================= end card =================
+const END = document.getElementById('endcard');
+const endHead = el('g', {}, END);
+const ef = makeFolder(endHead, null); ef.g.setAttribute('transform', 'scale(.62)');
+const endName = txt(endHead, '~/Documents/homedir', { x: 64, y: 16, size: 48, mono: true, weight: 600, fill: C.ink });
+const endHeadW = 64 + endName.getComputedTextLength();
+const endSub = txt(END, 'One folder in iCloud, the same setup on every Mac.', { x: 960, y: 372, size: 32, anchor: 'middle', fill: C.sub });
+const ROWS = [
+  ['link', C.green, C.greenT, C.greenD, 'Links', 'one live file on every Mac.'],
+  ['copy', C.amber, C.amberT, C.amberD, 'Copies', 'optional snapshots of files programs rewrite.'],
+  ['box', C.purple, C.purpleT, C.purpleD, 'Backups', 'a daily way back.']
+];
+const rowG = ROWS.map(([g, col, tint, dark, head, rest], i) => {
+  const r = el('g', {}, END);
+  el('circle', { cx: 0, cy: -16, r: 36, fill: tint, stroke: col, 'stroke-width': 3 }, r);
+  const gl = glyph(r, g); gl.setAttribute('stroke', col); gl.setAttribute('transform', 'translate(0,-16) scale(1.5)'); gl.setAttribute('stroke-width', 2.2);
+  const t1 = txt(r, '', { x: 66, y: 2, size: 54, fill: C.ink });
+  const h = el('tspan', { 'font-weight': 700, fill: dark }, t1); h.textContent = head + ': ';
+  const rr = el('tspan', {}, t1); rr.textContent = rest;
+  return { r, w: 66 + t1.getComputedTextLength() };
+});
+const rowsW = Math.max(...rowG.map(r => r.w));
+on(t => {
+  const wo = 1 - P(t, 49.9, 50.4);
+  world.setAttribute('opacity', fmt(wo));
+  world.setAttribute('display', wo > 0 ? 'inline' : 'none');
+  const show = t > 50.0;
+  END.setAttribute('display', show ? 'inline' : 'none');
+  if (!show) return;
+  const h = P(t, 50.2, 50.8, Ease.out);
+  endHead.setAttribute('transform', `translate(${fmt(960 - endHeadW / 2 + 26)},${fmt(275 + (1 - h) * 16)})`);
+  endHead.setAttribute('opacity', fmt(h));
+  endSub.setAttribute('opacity', fmt(P(t, 50.5, 51.1)));
+  rowG.forEach((r, i) => {
+    const p = P(t, 50.9 + i * .5, 51.5 + i * .5, Ease.out);
+    r.r.setAttribute('transform', `translate(${fmt(960 - rowsW / 2 + 36 + (1 - p) * 30)},${515 + i * 130})`);
+    r.r.setAttribute('opacity', fmt(p));
+  });
+});
+
+// ================= seek / play =================
+let built = true;
+function seek(t) {
+  t = clamp(+t || 0, 0, DURATION);
+  for (const f of updates) f(t);
+  window.__t = t;
+}
+window.seek = seek;
+window.DURATION = DURATION;
+seek(0);
+window.READY = true;
+
+// browser playback (not used for rendering)
+const params = new URLSearchParams(location.search);
+if (params.has('render')) { document.documentElement.classList.add('render'); return; }
+const scrub = document.getElementById('scrub'), clock = document.getElementById('clock'), btn = document.getElementById('play');
+const reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+let playing = !reduce, cur = params.has('t') ? +params.get('t') : 0, last = null;
+function show(t) { seek(t); scrub.value = t; clock.textContent = t.toFixed(1) + ' s'; }
+function loop(now) {
+  if (playing) { if (last != null) { cur += (now - last) / 1000; if (cur > DURATION) cur = 0; } last = now; show(cur); }
+  else last = null;
+  requestAnimationFrame(loop);
+}
+btn.textContent = playing ? 'Pause' : 'Play';
+btn.addEventListener('click', () => { playing = !playing; btn.textContent = playing ? 'Pause' : 'Play'; });
+scrub.addEventListener('input', () => { cur = +scrub.value; playing = false; btn.textContent = 'Play'; show(cur); });
+show(reduce ? 49.5 + 3 : cur);
+if (reduce) cur = 52.5;
+requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>

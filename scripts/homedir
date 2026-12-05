@@ -1,0 +1,2550 @@
+#!/bin/bash
+#
+# homedir: keep the config files of a home folder in one synced folder (the
+# "store": in iCloud Drive, Dropbox, Google Drive, Syncthing or any folder a
+# sync service keeps on every machine). Three kinds of rows in <store>/manifest.tsv:
+#   link   the real item lives in the store; ~/<path> is a symlink to it (live)
+#   copy   the real file stays in ~; sync keeps this machine's snapshot in copies/<machine>/
+#   alias  ~/<path> is a symlink with a given link text (two names, one file)
+# A daily tar in backups/ guards against a bad edit the sync service has
+# already carried to every machine.
+#
+# Run "homedir help" for the commands. Runs on macOS (bash 3.2 and the tools
+# that ship with it) and Linux (GNU or busybox userland, bash installed); the
+# few calls that differ go through the small helpers under "portability".
+# The store is found from this script's own location
+# (<store>/_homedir/homedir), so the same store works for any user name.
+#
+# Environment overrides (mainly for tests):
+#   HOMEDIR_ICLOUD=documents|drive|none   skip iCloud detection
+#   HOMEDIR_NOW=<epoch seconds>           "now" for backup naming and retention
+#   HOMEDIR_SHELL=<name>                  login shell (default: the user database, then $SHELL)
+#   HOMEDIR_HOST, HOMEDIR_USER            machine and user name to record
+#   HOMEDIR_BREW=<path>|none              brew used for the Brewfile snapshot
+
+unset CDPATH
+umask 022
+
+TAB=$(printf '\t')
+NL='
+'
+case $(uname -s 2>/dev/null) in Darwin) OS=macos ;; *) OS=linux ;; esac
+MARK_BEGIN='# >>> synced-home >>>'
+MARK_END='# <<< synced-home <<<'
+# Markers written by versions of this skill before it was renamed; still
+# recognised so a hook installed then is replaced or removed, never doubled.
+OLD_MARK_BEGIN='# >>> homedir-icloud-sync >>>'
+OLD_MARK_END='# <<< homedir-icloud-sync <<<'
+RESERVED='README.homedir.md AGENTS.md guide.html manifest.tsv homedir.conf _homedir copies backups'
+PREV_GROUP='From your previous setup'
+if [ "$OS" = macos ]; then
+  STATE_DIR="$HOME/.local/state/homedir"
+  LOG_FILE="$HOME/Library/Logs/homedir-sync.log"
+else
+  STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/homedir"
+  LOG_FILE="$STATE_DIR/sync.log"
+fi
+STAMP="$STATE_DIR/sync.stamp"
+GEN_MARK='<!-- Written by homedir init. Delete this line to keep your own edits. -->'
+DRY=
+
+# ---------------------------------------------------------------- basics ----
+
+die() { echo "homedir: $*" >&2; exit 1; }
+warn() { echo "homedir: warning: $*" >&2; }
+note() { echo "homedir: note: $*" >&2; }
+now_ts() { date '+%Y-%m-%d %H:%M:%S'; }
+log() { echo "$(now_ts) $*"; }
+log_err() { echo "$(now_ts) ERROR $*" >&2; }
+# Log every line of a command's captured output with a timestamp.
+log_lines() {
+  local prefix=$1 l
+  [ -n "$2" ] || return 0
+  while IFS= read -r l; do echo "$(now_ts) $prefix$l" >&2; done <<EOF
+$2
+EOF
+}
+
+# Find this script (following symlinks to it) and decide where the store is.
+_src=${BASH_SOURCE[0]:-$0}
+while [ -L "$_src" ]; do
+  _t=$(readlink "$_src")
+  case $_t in /*) _src=$_t ;; *) _src=${_src%/*}/$_t ;; esac
+done
+case $_src in */*) _dir=${_src%/*} ;; *) _dir=. ;; esac
+SELF_DIR=$(cd "$_dir" && pwd) || { echo "homedir: cannot find my own folder" >&2; exit 1; }
+SELF="$SELF_DIR/${_src##*/}"
+if [ "${SELF_DIR##*/}" = _homedir ]; then MODE=store; S=${SELF_DIR%/*}; else MODE=skill; S=; fi
+CATALOG="$SELF_DIR/catalog.tsv"
+
+tilde() {
+  case $1 in
+    "$HOME") printf '%s\n' '~' ;;
+    "$HOME"/*) printf '~/%s\n' "${1#"$HOME"/}" ;;
+    *) printf '%s\n' "$1" ;;
+  esac
+}
+
+# JSON string escaping, the one function used for every string we print as
+# JSON. Sets JS to the quoted string. < > & are escaped too, so the result
+# can sit inside an HTML <script> element.
+js() {
+  local s=$1 bs='\' q='"' out c i n
+  s=${s//"$bs"/"$bs$bs"}
+  s=${s//"$q"/"$bs$q"}
+  s=${s//</"${bs}u003c"}
+  s=${s//>/"${bs}u003e"}
+  s=${s//&/"${bs}u0026"}
+  case $s in
+    *[[:cntrl:]]*)
+      s=${s//"$NL"/"${bs}n"}
+      s=${s//"$TAB"/"${bs}t"}
+      s=${s//$'\r'/"${bs}r"}
+      case $s in
+        *[[:cntrl:]]*)
+          out= n=${#s} i=0
+          while [ $i -lt $n ]; do
+            c=${s:i:1}
+            case $c in
+              [[:cntrl:]]) out=$out$(printf '\\u%04x' "'$c") ;;
+              *) out=$out$c ;;
+            esac
+            i=$((i + 1))
+          done
+          s=$out ;;
+      esac ;;
+  esac
+  JS="\"$s\""
+}
+jbool() { if [ "$1" = 1 ] || [ "$1" = true ]; then JS=true; else JS=false; fi; }
+
+# Logical normalisation of an absolute path (., .. and // removed). Sets R.
+norm_abs() {
+  local rest=${1#/} out= c
+  while [ -n "$rest" ]; do
+    case $rest in */*) c=${rest%%/*}; rest=${rest#*/} ;; *) c=$rest; rest= ;; esac
+    case $c in ''|.) ;; ..) out=${out%/*} ;; *) out=$out/$c ;; esac
+  done
+  R=${out:-/}
+}
+
+# Absolute logical path for a user-given path (~ and relative allowed). Sets R.
+abspath() {
+  local p=$1
+  case $p in "~") p=$HOME ;; "~/"*) p=$HOME/${p#"~/"} ;; /*) ;; *) p=$PWD/$p ;; esac
+  norm_abs "$p"
+}
+
+# A home path given by the user ("~/.zshrc", ".zshrc", "$HOME/.zshrc") as a
+# clean path relative to ~. Relative paths are relative to ~, not to the
+# current folder. Sets R.
+norm_rel() {
+  local p=$1 out= c rest
+  case $p in *"$TAB"*|*"$NL"*) die "names with tabs or line breaks are not supported: $p" ;; esac
+  case $p in
+    "~"|"$HOME") p= ;;
+    "~/"*) p=${p#"~/"} ;;
+    "$HOME/"*) p=${p#"$HOME/"} ;;
+    /*) die "$p is outside your home folder ($HOME)" ;;
+  esac
+  rest=$p
+  while [ -n "$rest" ]; do
+    case $rest in */*) c=${rest%%/*}; rest=${rest#*/} ;; *) c=$rest; rest= ;; esac
+    case $c in ''|.) ;; ..) die "paths containing .. are not supported: $1" ;; *) out=${out:+$out/}$c ;; esac
+  done
+  [ -n "$out" ] || die "give a path inside your home folder, not the home folder itself"
+  R=$out
+}
+
+# Store path for a home path: drop the leading dot of every component.
+undot() {
+  local rest=$1 out= c
+  while [ -n "$rest" ]; do
+    case $rest in */*) c=${rest%%/*}; rest=${rest#*/} ;; *) c=$rest; rest= ;; esac
+    c=${c#.}
+    [ -n "$c" ] && out=${out:+$out/}$c
+  done
+  R=$out
+}
+
+# Relative path from folder $1 to path $2 (both absolute, normalised). Sets R.
+relpath() {
+  local from=${1%/}/ to=$2 up=
+  while :; do
+    case $to/ in "$from"*) break ;; esac
+    from=${from%/}; from=${from%/*}/; up=$up../
+    [ "$from" = / ] && break
+  done
+  if [ "$from" = / ]; then R=$up${to#/}; else R=$up${to#"$from"}; fi
+  [ -n "$R" ] || R=.
+}
+
+# ----------------------------------------------------------- portability ----
+# Every call whose flags differ between macOS (BSD tools) and Linux (GNU or
+# busybox) goes through one of these.
+
+if [ "$OS" = macos ]; then
+  file_mode() { stat -f %Lp "$1" 2>/dev/null; }          # permission bits, e.g. 644
+  mtime_of() { stat -f %m "$1" 2>/dev/null; }            # epoch seconds
+  size_of() { stat -L -f %z "$1" 2>/dev/null; }          # bytes, following a link
+  dev_of() { stat -L -f %d "$1" 2>/dev/null; }           # device number
+  # stat flag and format for "mode<TAB>path" lines (find -exec stat ... {} +).
+  STAT_F=-f STAT_MODE_FMT="%Lp$TAB%N"
+  dir_kb() { du -sAkH "$1" 2>/dev/null | awk '{print $1}'; }
+  epoch_fmt() { date -r "$1" "+$2" 2>/dev/null; }        # epoch, format -> text
+else
+  file_mode() { stat -c %a "$1" 2>/dev/null; }
+  mtime_of() { stat -c %Y "$1" 2>/dev/null; }
+  size_of() { stat -L -c %s "$1" 2>/dev/null; }
+  dev_of() { stat -L -c %d "$1" 2>/dev/null; }
+  STAT_F=-c STAT_MODE_FMT="%a$TAB%n"
+  dir_kb() { du -sk "$1/" 2>/dev/null | awk '{print $1}'; }
+  epoch_fmt() { date -d "@$1" "+$2" 2>/dev/null; }
+fi
+# Temporary file in $TMPDIR (mktemp -t differs between BSD and GNU).
+mk_tmp() { mktemp "${TMPDIR:-/tmp}/$1.XXXXXX"; }
+# Checksum of stdin, for "has this changed" comparisons only.
+hash_stdin() { cksum | awk '{print $1 $2}'; }
+# Days since 1970-01-01 for a YYYY-MM-DD date, in pure arithmetic (no date
+# flags, no time zones, no DST). Sets R.
+day_num() {
+  local y=${1%%-*} m d
+  m=${1#*-}; d=${m#*-}; m=${m%%-*}
+  y=$((10#$y)) m=$((10#$m)) d=$((10#$d))
+  [ $m -le 2 ] && y=$((y - 1))
+  local era=$(( (y >= 0 ? y : y - 399) / 400 ))
+  local yoe=$((y - era * 400))
+  local mp=$(( (m + 9) % 12 ))
+  local doy=$(( (153 * mp + 2) / 5 + d - 1 ))
+  local doe=$(( yoe * 365 + yoe / 4 - yoe / 100 + doy ))
+  R=$(( era * 146097 + doe - 719468 ))
+}
+# tar of the store: on macOS without resource forks and extended attributes.
+tar_create() { # archive, parent dir, items...
+  local out=$1 dir=$2
+  shift 2
+  if [ "$OS" = macos ]; then
+    COPYFILE_DISABLE=1 tar -czf "$out" --no-mac-metadata --no-xattrs --exclude .DS_Store -C "$dir" "$@"
+  else
+    tar -czf "$out" --exclude .DS_Store -C "$dir" "$@"
+  fi
+}
+# Compare two items (files or folders) by content: the same names, files
+# byte for byte (cmp), symlinks by their text. Like diff -r, but never
+# following a symlink, and the same on BSD, GNU and busybox. 0 = identical.
+same_content() {
+  local a=$1 b=$2 la lb p
+  if [ -L "$a" ]; then [ -L "$b" ] && [ "$(readlink "$a")" = "$(readlink "$b")" ]; return; fi
+  if [ ! -d "$a" ]; then [ -f "$a" ] && [ -f "$b" ] && [ ! -L "$b" ] && cmp -s "$a" "$b"; return; fi
+  [ -d "$b" ] && [ ! -L "$b" ] || return 1
+  la=$(cd "$a" && find . | LC_ALL=C sort) || return 1
+  lb=$(cd "$b" && find . | LC_ALL=C sort) || return 1
+  [ "$la" = "$lb" ] || return 1
+  while IFS= read -r p; do
+    if [ -L "$a/$p" ]; then
+      [ -L "$b/$p" ] && [ "$(readlink "$a/$p")" = "$(readlink "$b/$p")" ] || return 1
+    elif [ -d "$a/$p" ]; then
+      [ -d "$b/$p" ] && [ ! -L "$b/$p" ] || return 1
+    elif [ -f "$a/$p" ]; then
+      [ -f "$b/$p" ] && [ ! -L "$b/$p" ] && cmp -s "$a/$p" "$b/$p" || return 1
+    fi
+  done <<EOF
+$la
+EOF
+  return 0
+}
+is_default_mode() {
+  local m; m=$(file_mode "$1")
+  if [ -d "$1" ]; then [ "$m" = 755 ]; else [ "$m" = 644 ]; fi
+}
+
+# Safe replacement of a file's content: copy to a temp file next to it, then
+# rename over it. Never a moment where neither version exists.
+atomic_copy() {
+  local from=$1 to=$2 dir tmp
+  dir=${to%/*}
+  mkdir -p "$dir" || return 1
+  tmp="$dir/.homedir-tmp.$$"
+  cp -p "$from" "$tmp" && mv -f "$tmp" "$to" || { rm -f "$tmp"; return 1; }
+}
+
+# Remove empty folders from $1 upwards, stopping at (not removing) $2.
+rmdir_up() {
+  local d=$1 stop=$2
+  while [ "$d" != "$stop" ]; do
+    case $d in "$stop"/*) ;; *) return 0 ;; esac
+    rmdir "$d" 2>/dev/null || return 0
+    d=${d%/*}
+  done
+}
+
+# Name for setting something aside: <path>.pre-homedir, .pre-homedir.2, ...
+aside_name() {
+  local n=2
+  R="$1.pre-homedir"
+  while [ -e "$R" ] || [ -L "$R" ]; do R="$1.pre-homedir.$n"; n=$((n + 1)); done
+}
+
+this_host() {
+  local n=
+  if [ -n "${HOMEDIR_HOST:-}" ]; then echo "$HOMEDIR_HOST"; return; fi
+  if [ "$OS" = macos ]; then n=$(scutil --get ComputerName 2>/dev/null); [ -n "$n" ] && { echo "$n"; return; }; fi
+  n=$(hostname -s 2>/dev/null) || n=
+  [ -n "$n" ] || n=$(hostname 2>/dev/null) || n=
+  [ -n "$n" ] || { [ -r /etc/hostname ] && n=$(head -n 1 /etc/hostname); }
+  n=${n%%.*}
+  echo "${n:-this-machine}"
+}
+this_user() { if [ -n "${HOMEDIR_USER:-}" ]; then echo "$HOMEDIR_USER"; else id -un; fi; }
+
+# Folder name for a machine: letters, digits, dot, dash, underscore; anything
+# else becomes _, and a leading dot is replaced too. The one place that
+# decides it; snapshots of a copy row live in <store>/copies/<this>/.
+machine_dir_of() { # host -> sanitized folder name
+  local n
+  n=$(printf '%s' "$1" | LC_ALL=C tr -c 'A-Za-z0-9._-' '_')
+  case $n in .*) n=_${n#.} ;; esac
+  printf '%s\n' "${n:-_}"
+}
+this_machine_dir() { machine_dir_of "$(this_host)"; }
+# Folder names of all Macs recorded in machines.tsv plus this one, one per line.
+machine_dirs() {
+  local f="$S/_homedir/machines.tsv" h u a b
+  this_machine_dir
+  [ -f "$f" ] || return 0
+  while IFS="$TAB" read -r h u a b || [ -n "$h" ]; do
+    case $h in ''|'#'*) continue ;; esac
+    machine_dir_of "$h"
+  done < "$f"
+}
+# Is $1 (a store path under copies/) inside a Mac folder?
+in_machine_dir() {
+  local top=${1#copies/} m
+  top=${top%%/*}
+  while IFS= read -r m; do [ "$m" = "$top" ] && return 0; done <<EOF2
+$(machine_dirs)
+EOF2
+  return 1
+}
+# This Mac's store path for a manifest store path: copies/X -> copies/<Mac>/X.
+snap_rel() {
+  case $1 in copies/?*) printf 'copies/%s/%s\n' "$(this_machine_dir)" "${1#copies/}" ;; *) printf '%s\n' "$1" ;; esac
+}
+# The store path of row $1 as it exists on this Mac.
+row_store() {
+  if [ "${MM[$1]}" = copy ]; then snap_rel "${MD[$1]}"; else printf '%s\n' "${MD[$1]}"; fi
+}
+# Find the snapshot to restore from for manifest store path $1. Sets SNAP
+# (absolute path, empty if none) and SNAPSRC (words for the output): this
+# Mac's own, else the newest of the other Macs' and the legacy flat one.
+snap_find() {
+  local rel=${1#copies/} me m p best= bt=0 t src=
+  SNAP= SNAPSRC=
+  me=$(this_machine_dir)
+  if [ -f "$S/copies/$me/$rel" ]; then SNAP="$S/copies/$me/$rel"; SNAPSRC="this machine's own snapshot"; return 0; fi
+  while IFS= read -r m; do
+    [ -n "$m" ] && [ "$m" != "$me" ] || continue
+    p="$S/copies/$m/$rel"
+    [ -f "$p" ] || continue
+    t=$(mtime_of "$p"); t=${t:-0}
+    if [ -z "$best" ] || [ "$t" -gt "$bt" ]; then best=$p bt=$t src="the snapshot of $m"; fi
+  done <<EOF2
+$(machine_dirs | sort -u)
+EOF2
+  p="$S/copies/$rel"
+  if [ -f "$p" ] && ! in_machine_dir "copies/$rel"; then
+    t=$(mtime_of "$p"); t=${t:-0}
+    if [ -z "$best" ] || [ "$t" -gt "$bt" ]; then best=$p bt=$t src="the older shared snapshot (copies/$rel)"; fi
+  fi
+  SNAP=$best SNAPSRC=$src
+  [ -n "$SNAP" ]
+}
+# Remove the legacy flat snapshot of manifest store path $1 once this Mac has
+# its own. Only that exact file, never one inside a Mac folder.
+legacy_cleanup() {
+  local rel=$1 old="$S/$1"
+  case $rel in copies/?*) ;; *) return 0 ;; esac
+  [ -f "$old" ] && [ ! -L "$old" ] || return 0
+  in_machine_dir "$rel" && return 0
+  if [ -n "$DRY" ]; then echo "would remove the older shared snapshot $rel (it stays in the backups)"; return 0; fi
+  if rm -f "$old"; then
+    log "removed the older shared snapshot $rel (it stays in the backups)"
+    rmdir_up "${old%/*}" "$S/copies"
+  fi
+}
+login_shell() {
+  local s=${HOMEDIR_SHELL:-}
+  if [ -z "$s" ]; then
+    local u; u=$(id -un 2>/dev/null)
+    if [ "$OS" = macos ]; then
+      s=$(dscl . -read "/Users/$u" UserShell 2>/dev/null | awk '{print $2; exit}')
+    else
+      s=$(getent passwd "$u" 2>/dev/null | awk -F: '{print $7; exit}')
+      [ -n "$s" ] || s=$(awk -F: -v u="$u" '$1 == u {print $7; exit}' /etc/passwd 2>/dev/null)
+    fi
+    [ -n "$s" ] || s=${SHELL:-}
+  fi
+  s=${s##*/}
+  echo "${s:-unknown}"
+}
+brew_bin() {
+  local b
+  if [ -n "${HOMEDIR_BREW+x}" ]; then
+    [ "$HOMEDIR_BREW" != none ] && [ -x "$HOMEDIR_BREW" ] && { echo "$HOMEDIR_BREW"; return 0; }
+    return 1
+  fi
+  b=$(command -v brew 2>/dev/null) && { echo "$b"; return 0; }
+  for b in /opt/homebrew/bin/brew /usr/local/bin/brew /home/linuxbrew/.linuxbrew/bin/brew "$HOME/.linuxbrew/bin/brew"; do
+    [ -x "$b" ] && { echo "$b"; return 0; }
+  done
+  return 1
+}
+
+# -------------------------------------------------------- iCloud, store ----
+
+# documents: ~/Documents is synced by iCloud ("Desktop & Documents Folders").
+# drive:     iCloud Drive is on, but ~/Documents is a local folder.
+# none:      no iCloud Drive folder.
+# Checks need no special permission beyond reading ~/Library/Mobile Documents
+# and the extended attributes of ~/Documents.
+icloud_state() {
+  case ${HOMEDIR_ICLOUD:-} in documents|drive|none) echo "$HOMEDIR_ICLOUD"; return ;; esac
+  [ "$OS" = macos ] || { echo none; return; }
+  local cd="$HOME/Library/Mobile Documents/com~apple~CloudDocs" a b
+  if [ -d "$cd" ]; then
+    # With Desktop & Documents on, iCloud Drive's "Documents" is the very same
+    # folder as ~/Documents (a symlink one way or the other).
+    if [ -e "$cd/Documents" ]; then
+      a=$(cd -P "$cd/Documents" 2>/dev/null && pwd)
+      b=$(cd -P "$HOME/Documents" 2>/dev/null && pwd)
+      if [ -n "$a" ] && [ "$a" = "$b" ]; then echo documents; return; fi
+    fi
+    echo drive; return
+  fi
+  # iCloud Drive folder not readable: fall back to the file-provider tag that
+  # iCloud puts on a synced ~/Documents.
+  case $(xattr -p com.apple.file-provider-domain-id "$HOME/Documents" 2>/dev/null) in
+    com.apple.CloudDocs.*) echo documents; return ;;
+  esac
+  echo none
+}
+# Physical path of $1, which need not exist yet: its deepest existing folder
+# resolved with cd -P, plus the rest. Sets R.
+phys_path() {
+  local p=$1 rest= d
+  while [ -n "$p" ] && [ ! -d "$p" ]; do rest=/${p##*/}$rest; p=${p%/*}; done
+  d=$(cd -P "${p:-/}" 2>/dev/null && pwd) || d=$p
+  R=${d%/}$rest
+  [ -n "$R" ] || R=/
+}
+# Which sync service keeps folder $1, from where it is. Sets SVC to its name
+# ("iCloud Drive", "Dropbox", ...) or "" when none is recognised (a plain
+# local folder, or a service this function does not know).
+store_service() {
+  local p h=$HOME docs top
+  SVC=
+  phys_path "$1"; p=$R
+  phys_path "$h"; h=$R
+  case $p/ in
+    "$h/Library/Mobile Documents/"*) SVC="iCloud Drive"; return ;;
+    "$h/Library/CloudStorage/"*)
+      top=${p#"$h/Library/CloudStorage/"}; top=${top%%/*}
+      case $top in
+        Dropbox*) SVC=Dropbox ;; GoogleDrive*) SVC="Google Drive" ;; OneDrive*) SVC=OneDrive ;;
+        Box*) SVC=Box ;; iCloud*) SVC="iCloud Drive" ;; *) SVC=${top%%-*} ;;
+      esac
+      return ;;
+    "$h/Dropbox/"*|"$h/Dropbox ("*) SVC=Dropbox; return ;;
+    "$h/Google Drive/"*|"$h/My Drive/"*|"$h/GoogleDrive/"*) SVC="Google Drive"; return ;;
+    "$h/OneDrive/"*|"$h/OneDrive - "*) SVC=OneDrive; return ;;
+    "$h/Box/"*|"$h/Box Sync/"*) SVC=Box; return ;;
+    "$h/Sync/"*) SVC=Syncthing; return ;;
+  esac
+  # ~/Documents and ~/Desktop are in iCloud with "Desktop & Documents Folders".
+  if [ "$(icloud_state)" = documents ]; then
+    for docs in Documents Desktop; do
+      phys_path "$HOME/$docs"
+      case $p/ in "$R/"*) SVC="iCloud Drive"; return ;; esac
+    done
+  fi
+  return 0
+}
+# How the store is synced, in words, for status and scan.
+store_words() {
+  store_service "$1"
+  case $SVC in
+    "iCloud Drive") echo "synced by iCloud Drive" ;;
+    ?*) echo "synced by $SVC" ;;
+    *) echo "not in a sync service homedir recognises: a plain local folder unless a service syncs it" ;;
+  esac
+}
+# The sentence about privacy for secrets, true for the store's service.
+privacy_words() {
+  store_service "${1:-$S}"
+  if [ "$SVC" = "iCloud Drive" ]; then echo "iCloud Drive is end-to-end encrypted only with Advanced Data Protection on."
+  else echo "The synced folder and its daily backups are as private as the service that syncs it."; fi
+}
+default_store() {
+  case ${1:-$(icloud_state)} in
+    drive) echo "$HOME/Library/Mobile Documents/com~apple~CloudDocs/homedir" ;;
+    *) echo "$HOME/Documents/homedir" ;;
+  esac
+}
+find_existing_store() {
+  local d
+  for d in "$(default_store)" "$HOME/Documents/homedir" "$HOME/Library/Mobile Documents/com~apple~CloudDocs/homedir"; do
+    [ -f "$d/manifest.tsv" ] && { echo "$d"; return 0; }
+  done
+  return 1
+}
+
+load_conf() {
+  SYNC_INTERVAL_HOURS=6 KEEP_LATEST=7 KEEP_AGES="14 30 60 90" BREWFILE=1 RELINK=1
+  local line k v
+  [ -n "$S" ] && [ -f "$S/homedir.conf" ] || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    case $line in ''|'#'*) continue ;; *=*) ;; *) continue ;; esac
+    k=${line%%=*}; v=${line#*=}
+    k=${k// /}; v=${v#\"}; v=${v%\"}
+    case $k in
+      SYNC_INTERVAL_HOURS|KEEP_LATEST) case $v in ''|*[!0-9]*) ;; *) eval "$k=\$v" ;; esac ;;
+      KEEP_AGES) case $v in *[!0-9\ ]*) ;; *) KEEP_AGES=$v ;; esac ;;
+      BREWFILE|RELINK) case $v in 0|1) eval "$k=\$v" ;; esac ;;
+    esac
+  done < "$S/homedir.conf"
+}
+
+need_store() {
+  local a
+  if [ "$MODE" = store ]; then
+    if [ -n "$STORE_ARG" ]; then
+      abspath "$STORE_ARG"; a=$R
+      [ "$a" -ef "$S" ] || die "this engine belongs to the store $(tilde "$S"); run the engine inside the other store instead"
+    fi
+  elif [ -n "$STORE_ARG" ]; then
+    abspath "$STORE_ARG"; S=$R
+  else
+    S=$(find_existing_store) || S=$(default_store)
+  fi
+  [ -f "$S/manifest.tsv" ] || die "no store at $(tilde "$S"); run 'homedir init' first"
+  load_conf
+}
+
+# "Keep Downloaded" for a store in iCloud Drive, so iCloud never evicts it.
+# Other services have their own "available offline" setting; on Linux and for
+# them this does nothing.
+pin_store() {
+  [ "$OS" = macos ] || return 0
+  store_service "$S"
+  [ "$SVC" = "iCloud Drive" ] || return 0
+  xattr -w 'com.apple.fileprovider.pinned#PX' 1 "$S" 2>/dev/null
+}
+
+# --------------------------------------------------------------- catalog ----
+
+load_catalog() {
+  CN=0
+  local pat tr gr nm rs sc wn
+  [ -f "$CATALOG" ] || return 0
+  while IFS="$TAB" read -r pat tr gr nm rs sc wn || [ -n "$pat" ]; do
+    case $pat in ''|'#'*) continue ;; esac
+    case $tr in link|copy|never|never-whole|skip) ;; *) continue ;; esac
+    [ "$wn" = - ] && wn=
+    [ "$rs" = - ] && rs=
+    CP[CN]=$pat CT[CN]=$tr CG[CN]=$gr CNM[CN]=$nm CR[CN]=$rs CS[CN]=$sc CW[CN]=$wn
+    CN=$((CN + 1))
+  done < "$CATALOG"
+}
+# First catalog row whose pattern matches the home path $1. Sets CI.
+cat_lookup() {
+  local i=0
+  CI=-1
+  while [ $i -lt $CN ]; do
+    case $1 in ${CP[i]}) CI=$i; return 0 ;; esac
+    i=$((i + 1))
+  done
+  return 1
+}
+# Is $1 a folder that the catalog lists items inside of?
+cat_is_container() {
+  local i=0
+  while [ $i -lt $CN ]; do
+    case ${CP[i]} in "$1"/*) return 0 ;; esac
+    i=$((i + 1))
+  done
+  return 1
+}
+
+# -------------------------------------------------------------- manifest ----
+
+load_manifest() {
+  MN=0
+  local m s d
+  [ -f "$S/manifest.tsv" ] || return 0
+  while IFS="$TAB" read -r m s d || [ -n "$m" ]; do
+    case $m in link|copy|alias) ;; *) continue ;; esac
+    MM[MN]=$m MS[MN]=$s MD[MN]=$d
+    MN=$((MN + 1))
+  done < "$S/manifest.tsv"
+}
+# Index of the row for home path $1. Sets MI.
+man_find() {
+  local i=0
+  MI=-1
+  while [ $i -lt $MN ]; do
+    [ "${MS[i]}" = "$1" ] && { MI=$i; return 0; }
+    i=$((i + 1))
+  done
+  return 1
+}
+# Rewrite the manifest from the arrays: link and copy rows first (in order),
+# alias rows after them, so an alias target usually exists first.
+save_manifest() {
+  local tmp i
+  tmp=$(mk_tmp homedir-manifest) || return 1
+  {
+    echo "# mode<TAB>path under ~<TAB>store path (link, copy) or link text (alias). See README.homedir.md."
+    i=0
+    while [ $i -lt $MN ]; do
+      [ "${MM[i]}" != alias ] && printf '%s\t%s\t%s\n' "${MM[i]}" "${MS[i]}" "${MD[i]}"
+      i=$((i + 1))
+    done
+    i=0
+    while [ $i -lt $MN ]; do
+      [ "${MM[i]}" = alias ] && printf '%s\t%s\t%s\n' "${MM[i]}" "${MS[i]}" "${MD[i]}"
+      i=$((i + 1))
+    done
+  } > "$tmp" || { rm -f "$tmp"; return 1; }
+  chmod 644 "$tmp"
+  mv -f "$tmp" "$S/manifest.tsv"
+}
+man_add() { MM[MN]=$1 MS[MN]=$2 MD[MN]=$3; MN=$((MN + 1)); save_manifest; }
+man_del() {
+  local i=$1 n=$((MN - 1))
+  while [ $i -lt $n ]; do
+    MM[i]=${MM[i+1]} MS[i]=${MS[i+1]} MD[i]=${MD[i+1]}
+    i=$((i + 1))
+  done
+  unset "MM[$n]" "MS[$n]" "MD[$n]"
+  MN=$n
+  save_manifest
+}
+
+# Where an alias row's link text points (logical, absolute). Sets R.
+alias_target() {
+  local link=$1 text=$2
+  case $text in /*) norm_abs "$text" ;; *) norm_abs "${link%/*}/$text" ;; esac
+}
+
+# ------------------------------------------------------------ add checks ----
+
+check_ancestors() {
+  local rel=$1 rest=$1 a= c
+  while :; do
+    case $rest in */*) c=${rest%%/*}; rest=${rest#*/} ;; *) break ;; esac
+    a=${a:+$a/}$c
+    if man_find "$a" && [ "${MM[MI]}" != copy ]; then
+      die "~/$rel is inside ~/$a, which is already tracked (${MM[MI]})"
+    fi
+    if [ -L "$HOME/$a" ]; then
+      die "~/$a is a symlink, so ~/$rel is not really in your home folder; track the real item instead"
+    fi
+    if cat_lookup "$a" && [ "${CT[CI]}" = never ]; then
+      die "~/$rel is inside ~/$a, which must never go into the store: ${CR[CI]}"
+    fi
+  done
+}
+check_tracking() {
+  local rel=$1 i=0
+  while [ $i -lt $MN ]; do
+    [ "${MS[i]}" = "$rel" ] && die "~/$rel is already tracked (${MM[i]})"
+    case ${MS[i]} in "$rel"/*) die "~/$rel contains ~/${MS[i]}, which is already tracked (${MM[i]})" ;; esac
+    i=$((i + 1))
+  done
+}
+check_descendants_never() {
+  local rel=$1 i=0 m hit=
+  local IFS=
+  shopt -s nullglob
+  while [ $i -lt $CN ] && [ -z "$hit" ]; do
+    case ${CT[i]} in
+      never|never-whole)
+        for m in "$HOME"/${CP[i]}; do
+          case $m in "$HOME/$rel/"*) hit=$m; break ;; esac
+        done ;;
+    esac
+    [ -z "$hit" ] && i=$((i + 1))
+  done
+  shopt -u nullglob
+  [ -z "$hit" ] || die "~/$rel contains ~/${hit#"$HOME"/}, which must never go into the store: ${CR[i]}"
+}
+check_store_path() { # mode dst explicit
+  local mode=$1 dst=$2 top=${2%%/*} i=0 p rest c
+  case " $RESERVED " in
+    *" $top "*)
+      if [ "$mode" = copy ] && [ "$top" = copies ] && [ "$dst" != copies ]; then :; else
+        if [ -n "$3" ]; then die "$dst is a name the store uses itself; choose another store path"; fi
+        die "~/$4 would be stored as $dst, a name the store uses itself; give a store path, e.g.: add $mode ~/$4 home-$dst"
+      fi ;;
+  esac
+  if [ "$mode" = copy ]; then
+    case $dst in copies/?*) ;; *) die "the store path of a copy must start with copies/" ;; esac
+  fi
+  while [ $i -lt $MN ]; do
+    if [ "${MM[i]}" != alias ]; then
+      [ "${MD[i]}" = "$dst" ] && die "the store path $dst is already used by ~/${MS[i]}; give another store path"
+      case ${MD[i]} in "$dst"/*) die "the store path $dst would contain ${MD[i]} (used by ~/${MS[i]}); give another store path" ;; esac
+      case $dst in "${MD[i]}"/*) die "the store path $dst is inside ${MD[i]} (used by ~/${MS[i]}); give another store path" ;; esac
+    fi
+    i=$((i + 1))
+  done
+  [ -e "$S/$dst" ] || [ -L "$S/$dst" ] && die "the store already has $dst; give another store path"
+  rest=$dst p=
+  while :; do
+    case $rest in */*) c=${rest%%/*}; rest=${rest#*/} ;; *) break ;; esac
+    p=${p:+$p/}$c
+    if [ -L "$S/$p" ] || { [ -e "$S/$p" ] && [ ! -d "$S/$p" ]; }; then
+      die "the store has a file at $p, so $dst cannot be made; give another store path"
+    fi
+  done
+}
+looks_like_private_key() {
+  [ -f "$1" ] && head -c 4096 "$1" 2>/dev/null | grep -q 'PRIVATE KEY-----'
+}
+
+# ------------------------------------------------------------------- add ----
+
+cmd_add() {
+  local mode=$1 arg=$2 sarg=$3 rel abs dst
+  case $mode in
+    link|copy) [ -n "$arg" ] || die "usage: homedir add $mode <home path> [store path]" ;;
+    alias) [ -n "$arg" ] && [ -n "$sarg" ] || die "usage: homedir add alias <home path> <link text>"
+           [ $# -le 3 ] || die "too many arguments"; cmd_add_alias "$arg" "$sarg"; return ;;
+    *) die "usage: homedir add link|copy|alias <home path> ..." ;;
+  esac
+  [ $# -le 3 ] || die "too many arguments (put paths with spaces in quotes)"
+  need_store; load_manifest; load_catalog
+  norm_rel "$arg"; rel=$R; abs="$HOME/$rel"
+  check_tracking "$rel"
+  check_ancestors "$rel"
+  if [ -L "$abs" ]; then
+    die "~/$rel is a symlink (to $(readlink "$abs")); track the real item, or use: add alias ~/$rel <link text>"
+  fi
+  [ -e "$abs" ] || die "~/$rel does not exist"
+  # The store itself, or a folder around it, can never be tracked.
+  local ps pa
+  ps=$(cd -P "$S" && pwd)
+  if [ -d "$abs" ]; then pa=$(cd -P "$abs" && pwd); else pa=$(cd -P "${abs%/*}" && pwd)/${abs##*/}; fi
+  case $ps/ in "$pa"/*) die "~/$rel holds the store itself" ;; esac
+  case $pa/ in "$ps"/*) die "~/$rel is inside the store" ;; esac
+  if cat_lookup "$rel"; then
+    case ${CT[CI]} in
+      never) die "~/$rel must never go into the store: ${CR[CI]}" ;;
+      never-whole) [ -d "$abs" ] && die "~/$rel must not be tracked as a whole: ${CR[CI]} Track single items inside it instead." ;;
+    esac
+  fi
+  if [ -d "$abs" ]; then
+    check_descendants_never "$rel"
+    local sock
+    sock=$(find "$abs" \( -type s -o -type p \) -print 2>/dev/null | head -n 1)
+    [ -z "$sock" ] || die "~/$rel contains a socket or pipe (~/${sock#"$HOME"/}), which cannot be synced; track single items inside it instead"
+    [ "$mode" = copy ] && die "copy works for single files; use link for a folder"
+  elif [ ! -f "$abs" ]; then
+    die "~/$rel is not a regular file or folder"
+  fi
+  if [ -n "$sarg" ]; then
+    case $sarg in /*) die "the store path must be relative to the store" ;; esac
+    norm_rel "$sarg"; dst=$R
+    check_store_path "$mode" "$dst" explicit "$rel"
+  else
+    undot "$rel"; dst=$R
+    [ "$mode" = copy ] && dst=copies/$dst
+    check_store_path "$mode" "$dst" "" "$rel"
+  fi
+  if [ "$mode" = link ]; then
+    local d1 d2
+    d1=$(dev_of "${abs%/*}"); d2=$(dev_of "$S")
+    [ "$d1" = "$d2" ] || die "~/$rel is on a different disk from the store; it cannot be moved there safely"
+  fi
+  # Warnings: never a refusal.
+  if [ $CI -ge 0 ]; then
+    if [ "$mode" = link ] && [ "${CT[CI]}" = copy ]; then
+      note "~/$rel is rewritten by its program. As a link it follows you to every machine; after the program saves, the link is repaired at the next sync$([ "$RELINK" = 1 ] || echo " (turn on RELINK=1 in homedir.conf for that)")."
+    fi
+    [ "${CS[CI]}" = 1 ] && warn "~/$rel may hold secrets. ${CW[CI]:+${CW[CI]} }$(privacy_words)"
+  fi
+  if looks_like_private_key "$abs"; then warn "~/$rel looks like a private key; think twice before putting it in the synced folder"; fi
+  if [ -n "$DRY" ]; then
+    if [ "$mode" = link ]; then echo "would move ~/$rel to $(tilde "$S/$dst") and leave a symlink in its place"
+    else echo "would keep a snapshot of ~/$rel in $(tilde "$S/$(snap_rel "$dst")")"; fi
+    return 0
+  fi
+  if [ "$mode" = copy ]; then
+    local snap
+    snap=$(snap_rel "$dst")
+    atomic_copy "$abs" "$S/$snap" || { rmdir_up "$S/${snap%/*}" "$S"; die "could not copy ~/$rel into the store"; }
+    man_add copy "$rel" "$dst" || { rm -f "${S:?}/${snap:?}"; rmdir_up "$S/${snap%/*}" "$S"; die "could not update manifest.tsv"; }
+    echo "copied ~/$rel -> $(tilde "$S/$snap") (this machine's snapshot, refreshed by sync)"
+    perms_record >/dev/null 2>&1
+    return 0
+  fi
+  link_in "$rel" "$dst"
+}
+
+# Move ~/<rel> into the store as <dst> and leave an absolute symlink. A
+# failure at any step leaves the item where it was.
+link_in() {
+  local rel=$1 dst=$2 src="$HOME/$1" dest="$S/$2" err
+  mkdir -p "${dest%/*}" || die "could not create the folder for $dst in the store"
+  if [ -e "$dest" ] || [ -L "$dest" ]; then die "the store already has $dst"; fi
+  err=$(mv -n "$src" "$dest" 2>&1)
+  if [ -e "$src" ] || [ -L "$src" ] || { [ ! -e "$dest" ] && [ ! -L "$dest" ]; }; then
+    [ -e "$dest" ] || rmdir_up "${dest%/*}" "$S"
+    die "could not move ~/$rel into the store; nothing was changed${err:+ ($err)}"
+  fi
+  if ! err=$(ln -s "$dest" "$src" 2>&1); then
+    if mv -n "$dest" "$src" 2>/dev/null && [ -e "$src" ]; then
+      rmdir_up "${dest%/*}" "$S"
+      die "could not create the symlink ($err); ~/$rel was moved back"
+    fi
+    die "could not create the symlink ($err) nor move the item back: it is now at $dest; move it back with: mv \"$dest\" \"$src\""
+  fi
+  if ! man_add link "$rel" "$dst"; then
+    rm -f "$src" && mv -n "$dest" "$src"
+    die "could not update manifest.tsv; ~/$rel was moved back"
+  fi
+  echo "linked ~/$rel -> $(tilde "$dest")"
+  perms_record >/dev/null 2>&1
+  return 0
+}
+
+cmd_add_alias() {
+  local rel text abs tgt cur tmp
+  need_store; load_manifest; load_catalog
+  norm_rel "$1"; rel=$R; abs="$HOME/$rel"; text=$2
+  case $text in *"$TAB"*|*"$NL"*) die "link texts with tabs or line breaks are not supported" ;; esac
+  check_tracking "$rel"
+  check_ancestors "$rel"
+  alias_target "$abs" "$text"; tgt=$R
+  [ "$tgt" = "$abs" ] && die "an alias cannot point at itself"
+  if [ -L "$abs" ]; then
+    cur=$(readlink "$abs")
+    [ "$cur" = "$text" ] || die "~/$rel is already a symlink, to $cur, not to $text; remove or change it first"
+    [ -n "$DRY" ] && { echo "would record the existing symlink ~/$rel -> $text"; return 0; }
+  elif [ -d "$abs" ]; then
+    die "~/$rel is a folder; an alias replaces only a file that is identical to its target"
+  elif [ -e "$abs" ]; then
+    [ -f "$tgt" ] || die "~/$rel exists and $text does not lead to a file to compare it with"
+    cmp -s "$abs" "$tgt" || die "~/$rel and $(tilde "$tgt") differ; merge them by hand first, then add the alias"
+    if [ -n "$DRY" ]; then echo "would replace ~/$rel (identical to $(tilde "$tgt")) with a symlink to $text"; return 0; fi
+    tmp="$abs.homedir-tmp.$$"
+    mv "$abs" "$tmp" || die "could not replace ~/$rel"
+    if ! ln -s "$text" "$abs" 2>/dev/null; then mv "$tmp" "$abs"; die "could not create the symlink; ~/$rel is unchanged"; fi
+    rm -f "$tmp"
+  else
+    if [ -n "$DRY" ]; then echo "would create the symlink ~/$rel -> $text"; return 0; fi
+    mkdir -p "${abs%/*}" && ln -s "$text" "$abs" || die "could not create the symlink ~/$rel"
+  fi
+  [ -e "$abs" ] || warn "~/$rel -> $text does not lead anywhere yet"
+  man_add alias "$rel" "$text" || die "could not update manifest.tsv"
+  echo "aliased ~/$rel -> $text"
+}
+
+# ---------------------------------------------------------------- remove ----
+
+cmd_remove() {
+  [ -n "$1" ] && [ $# -eq 1 ] || die "usage: homedir remove <home path>"
+  need_store; load_manifest
+  local rel abs dst
+  norm_rel "$1"; rel=$R; abs="$HOME/$rel"
+  man_find "$rel" || die "~/$rel is not tracked"
+  local i=$MI mode=${MM[MI]}
+  dst=${MD[MI]}
+  case $mode in
+    alias)
+      if [ -L "$abs" ] && [ "$(readlink "$abs")" = "$dst" ]; then
+        [ -n "$DRY" ] && { echo "would delete the symlink ~/$rel and drop its row"; return 0; }
+        rm -f "$abs" || die "could not delete ~/$rel"
+      else
+        [ -n "$DRY" ] && { echo "would drop the row (~/$rel is no longer that symlink; left alone)"; return 0; }
+        { [ -e "$abs" ] || [ -L "$abs" ]; } && note "~/$rel is no longer the symlink to $dst; left as it is"
+      fi
+      man_del $i || die "could not update manifest.tsv"
+      echo "removed alias ~/$rel" ;;
+    copy)
+      local sub=${dst#copies/} m gone=
+      if [ -e "$abs" ] || [ -L "$abs" ]; then :
+      elif snap_find "$dst"; then
+        if [ -n "$DRY" ]; then echo "would copy $SNAPSRC back to ~/$rel (it is missing there)"
+        else
+          mkdir -p "${abs%/*}" && cp -p "$SNAP" "$abs" || die "could not copy the snapshot back to ~/$rel"
+          echo "~/$rel was missing; $SNAPSRC was copied back there"
+        fi
+      fi
+      # The row goes from the manifest for every Mac, so every Mac's snapshot
+      # of it goes too, and the legacy shared one.
+      while IFS= read -r m; do
+        [ -f "$S/copies/$m/$sub" ] || continue
+        gone="$gone $m"
+        [ -n "$DRY" ] || { rm -f "${S:?}/copies/${m:?}/${sub:?}"; rmdir_up "$(dirname "$S/copies/$m/$sub")" "$S/copies"; }
+      done <<EOF
+$(machine_dirs | sort -u)
+EOF
+      if [ -f "$S/$dst" ] && ! in_machine_dir "$dst"; then
+        gone="$gone (older shared snapshot)"
+        [ -n "$DRY" ] || { rm -f "${S:?}/${dst:?}"; rmdir_up "$S/${dst%/*}" "$S/copies"; }
+      fi
+      if [ -n "$DRY" ]; then
+        echo "would stop tracking ~/$rel for every machine and delete its snapshots${gone:+ (of:$gone)}"; return 0
+      fi
+      man_del $i || die "could not update manifest.tsv"
+      echo "stopped tracking ~/$rel (copy); deleted its snapshots for every machine${gone:+ (of:$gone)}" ;;
+    link)
+      local own=
+      case " $RESERVED " in *" ${dst%%/*} "*) own=1 ;; esac
+      if [ -L "$abs" ]; then
+        [ "$abs" -ef "$S/$dst" ] || [ "$(readlink "$abs")" = "$S/$dst" ] || die "~/$rel points to $(readlink "$abs"), not into the store; fix it by hand"
+      elif [ -e "$abs" ]; then
+        die "~/$rel is no longer a symlink (a program replaced it with a plain file); the store still has $(tilde "$S/$dst"). Run 'homedir relink ~/$rel' or decide by hand which version to keep"
+      fi
+      if [ -n "$own" ]; then
+        [ -n "$DRY" ] && { echo "would delete the symlink ~/$rel (the store keeps its own $dst)"; return 0; }
+        rm -f "$abs"; man_del $i || die "could not update manifest.tsv"
+        echo "removed ~/$rel (a link to the store's own $dst)"; return 0
+      fi
+      { [ -e "$S/$dst" ] || [ -L "$S/$dst" ]; } || die "$(tilde "$S/$dst") is missing from the store; nothing to move back"
+      if [ -n "$DRY" ]; then echo "would move $(tilde "$S/$dst") back to ~/$rel"; return 0; fi
+      if [ -L "$abs" ]; then rm -f "$abs" || die "could not delete the symlink ~/$rel"; fi
+      mkdir -p "${abs%/*}"
+      if ! mv -n "$S/$dst" "$abs" 2>/dev/null || [ ! -e "$abs" ] || [ -L "$abs" ]; then
+        [ -e "$abs" ] || [ -L "$abs" ] || ln -s "$S/$dst" "$abs"
+        die "could not move $(tilde "$S/$dst") back to ~/$rel; the link was put back"
+      fi
+      rmdir_up "$S/${dst%/*}" "$S"
+      man_del $i || die "could not update manifest.tsv (the item is back in ~/$rel)"
+      echo "moved back ~/$rel (no longer tracked)"
+      perms_record >/dev/null 2>&1 ;;
+  esac
+  return 0
+}
+
+# ----------------------------------------------------------------- perms ----
+
+# perms.tsv: mode<TAB>store path for every file that is not 644 and folder
+# that is not 755. iCloud can drop Unix permissions; restore reapplies them.
+# A recorded mode is also reapplied when the item is back at the default,
+# which is what a dropped permission looks like.
+perms_record() {
+  local f="$S/_homedir/perms.tsv" ps tmp m p
+  [ -d "$S/_homedir" ] || return 0
+  ps=$(cd -P "$S" && pwd) || return 1
+  tmp=$(mk_tmp homedir-perms) || return 1
+  find "$ps" \( -path "$ps/backups" -o -name .DS_Store -o -name '.homedir-tmp.*' \) -prune -o \
+       \( \( -type f ! -perm 644 \) -o \( -type d ! -perm 755 \) \) -exec stat "$STAT_F" "$STAT_MODE_FMT" {} + 2>/dev/null \
+    | HD_P="$ps/" LC_ALL=C awk -F "$TAB" '
+        BEGIN { p = ENVIRON["HD_P"]; n = length(p) }
+        substr($0, index($0, FS) + 1, n) == p { i = index($0, FS); print substr($0, 1, i - 1) FS substr($0, i + 1 + n) }' \
+    > "$tmp.new"
+  # Recorded modes for items that are now back at the default: reapply.
+  if [ -f "$f" ]; then
+    LC_ALL=C awk -F "$TAB" 'NR == FNR { seen[$2] = 1; next } /^#/ || NF < 2 { next } !($2 in seen)' "$tmp.new" "$f" |
+    while IFS="$TAB" read -r m p; do
+      [ -e "$S/$p" ] && [ ! -L "$S/$p" ] || continue
+      if is_default_mode "$S/$p"; then
+        if [ -z "$DRY" ]; then chmod "$m" "$S/$p" 2>/dev/null && log "set mode $m on $p again (as recorded in perms.tsv)"; fi
+        printf '%s\t%s\n' "$m" "$p" >> "$tmp.new"
+      fi
+    done
+  fi
+  {
+    echo "# mode<TAB>path in the store, for files not 644 and folders not 755. Written by sync, reapplied by restore."
+    echo "# A recorded mode is put back when the item returns to the default; delete a line to stop that."
+    LC_ALL=C sort -t "$TAB" -k2 "$tmp.new"
+  } > "$tmp"
+  rm -f "$tmp.new"
+  if [ -n "$DRY" ] || cmp -s "$tmp" "$f"; then rm -f "$tmp"; return 0; fi
+  chmod 644 "$tmp"; mv -f "$tmp" "$f" && log "recorded permissions in perms.tsv"
+}
+perms_apply() {
+  local f="$S/_homedir/perms.tsv" m p n=0
+  [ -f "$f" ] || { PERMS_CHANGED=0; return 0; }
+  while IFS="$TAB" read -r m p || [ -n "$m" ]; do
+    case $m in ''|'#'*) continue ;; esac
+    [ -e "$S/$p" ] && [ ! -L "$S/$p" ] || continue
+    [ "$(file_mode "$S/$p")" = "$m" ] && continue
+    if [ -n "$DRY" ]; then echo "would set mode $m on $p"; else chmod "$m" "$S/$p" && echo "set mode $m on $p"; fi
+    n=$((n + 1))
+  done < "$f"
+  PERMS_CHANGED=$n
+}
+
+# -------------------------------------------------------------- machines ----
+
+record_machine() {
+  local f="$S/_homedir/machines.tsv" host user today tmp found= h u a b
+  host=$(this_host); user=$(this_user); today=$(date +%Y-%m-%d)
+  [ -n "$DRY" ] && return 0
+  tmp=$(mk_tmp homedir-machines) || return 1
+  {
+    echo "# host<TAB>user<TAB>first seen<TAB>last sync"
+    if [ -f "$f" ]; then
+      while IFS="$TAB" read -r h u a b || [ -n "$h" ]; do
+        case $h in ''|'#'*) continue ;; esac
+        if [ "$h" = "$host" ] && [ "$u" = "$user" ]; then found=1; b=$today; fi
+        printf '%s\t%s\t%s\t%s\n' "$h" "$u" "$a" "$b"
+      done < "$f"
+    fi
+    [ -n "$found" ] || printf '%s\t%s\t%s\t%s\n' "$host" "$user" "$today" "$today"
+  } > "$tmp"
+  if cmp -s "$tmp" "$f"; then rm -f "$tmp"; else chmod 644 "$tmp"; mv -f "$tmp" "$f"; fi
+}
+
+# ---------------------------------------------------------------- backup ----
+
+backup_list() {
+  ls "$S/backups" 2>/dev/null | grep -E '^[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{6}\.tar\.gz$' | sort
+}
+
+# One tar per calendar day; keep the newest KEEP_LATEST plus, for each age in
+# KEEP_AGES, the oldest backup that is no older than that.
+do_backup() {
+  local prune_only=$1 B="$S/backups" now stamp today ps parent bn tmp err files keep f limit age tn e
+  now=${HOMEDIR_NOW:-$(date +%s)}
+  case $now in ""|*[!0-9]*) log_err "backup: bad HOMEDIR_NOW: $now"; return 1 ;; esac
+  stamp=$(epoch_fmt "$now" %Y-%m-%d_%H%M%S) && [ -n "$stamp" ] || { log_err "backup: bad HOMEDIR_NOW: $now"; return 1; }
+  today=${stamp%%_*}
+  if [ -z "$DRY" ]; then
+    mkdir -p "$B" && chmod 700 "$B" || { log_err "backup: cannot create $(tilde "$B")"; return 1; }
+  fi
+  files=$(backup_list)
+  if [ -z "$prune_only" ] && ! printf '%s\n' "$files" | grep -q "^$today"; then
+    if [ -n "$DRY" ]; then
+      echo "would create backups/$stamp.tar.gz"
+      files=$(printf '%s\n%s\n' "$files" "$stamp.tar.gz" | grep . | sort)
+    else
+      ps=$(cd -P "$S" && pwd); bn=${ps##*/}; parent=${ps%/*}; [ -n "$parent" ] || parent=/
+      # Name the top-level items one by one: backups/ (and .DS_Store) are left
+      # out, and tar never follows a symlink, so the tar cannot hold itself.
+      set --
+      shopt -s nullglob dotglob
+      for e in "$ps"/*; do
+        case ${e##*/} in backups|.DS_Store) continue ;; esac
+        set -- "$@" "$bn/${e##*/}"
+      done
+      shopt -u nullglob dotglob
+      tmp=$(mktemp "$B/.partial.XXXXXX") || { log_err "backup: cannot write in $(tilde "$B")"; return 1; }
+      if err=$(tar_create "$tmp" "$parent" "$@" 2>&1) \
+         && tar -tzf "$tmp" >/dev/null 2>&1; then
+        if chmod 600 "$tmp" && mv "$tmp" "$B/$stamp.tar.gz"; then
+          log "backup: created $stamp.tar.gz"
+        else
+          rm -f "$tmp"; log_err "backup: could not store $stamp.tar.gz"; return 1
+        fi
+      else
+        rm -f "$tmp"
+        log_lines "backup: tar: " "$err"
+        log_err "backup: tar failed, nothing pruned"; return 1
+      fi
+      files=$(backup_list)
+    fi
+  fi
+  [ -n "$files" ] || return 0
+  keep=$(printf '%s\n' "$files" | tail -n "$KEEP_LATEST")
+  day_num "$today"; tn=$R
+  for limit in $KEEP_AGES; do
+    for f in $files; do
+      day_num "${f%%_*}"; age=$((tn - R))
+      if [ "$age" -le "$limit" ]; then keep="$keep$NL$f"; break; fi
+    done
+  done
+  for f in $files; do
+    printf '%s\n' "$keep" | grep -qx "$f" && continue
+    if [ -n "$DRY" ]; then echo "would remove backups/$f"
+    else rm -f "$B/$f" && log "backup: removed $f"; fi
+  done
+  return 0
+}
+
+cmd_backup() {
+  local po=
+  while [ $# -gt 0 ]; do
+    case $1 in --prune-only) po=1 ;; *) die "usage: homedir backup [--prune-only]" ;; esac; shift
+  done
+  need_store
+  do_backup "$po"
+}
+
+# ------------------------------------------------------------ hook (shell) --
+
+hook_cmd_path() {
+  local p="$S/_homedir/homedir"
+  case $p in "$HOME"/*) p="\$HOME/${p#"$HOME"/}" ;; esac
+  case ${p#\$HOME} in *[\"\$\`\\]*) die "the store path contains a quote, \$, \` or backslash; add the hook by hand" ;; esac
+  HP=$p
+}
+hook_block() {
+  hook_cmd_path
+  if [ "$1" = fish ]; then
+    printf '%s\n' "$MARK_BEGIN" \
+      "# Refreshes the homedir store (snapshots, permissions, daily backup) at most every" \
+      "# few hours, in the background. Added by: homedir hook install" \
+      "if status is-interactive; and test -f \"$HP\"" \
+      "    /bin/bash \"$HP\" auto" \
+      "end" "$MARK_END"
+  else
+    printf '%s\n' "$MARK_BEGIN" \
+      "# Refreshes the homedir store (snapshots, permissions, daily backup) at most every" \
+      "# few hours, in the background. Added by: homedir hook install" \
+      "case \$- in *i*) [ -f \"$HP\" ] && /bin/bash \"$HP\" auto ;; esac" "$MARK_END"
+  fi
+}
+# Which file each shell's interactive startup reads. Terminal apps on macOS
+# start login shells, so bash reads the first of .bash_profile, .bash_login,
+# .profile (never creating .bash_profile when one of the others exists, which
+# would hide it). Terminals on Linux start non-login shells, which read
+# .bashrc.
+hook_file() {
+  local f
+  case $1 in
+    fish) echo "${XDG_CONFIG_HOME:-$HOME/.config}/fish/conf.d/homedir-sync.fish" ;;
+    zsh) echo "${ZDOTDIR:-$HOME}/.zshrc" ;;
+    bash)
+      [ "$OS" = macos ] || { echo "$HOME/.bashrc"; return; }
+      for f in .bash_profile .bash_login .profile; do
+        if [ -e "$HOME/$f" ] || [ -L "$HOME/$f" ]; then echo "$HOME/$f"; return; fi
+      done
+      echo "$HOME/.bash_profile" ;;
+    *) return 1 ;;
+  esac
+}
+hook_candidates() {
+  echo "${XDG_CONFIG_HOME:-$HOME/.config}/fish/conf.d/homedir-sync.fish"
+  echo "${ZDOTDIR:-$HOME}/.zshrc"
+  echo "$HOME/.bash_profile"; echo "$HOME/.bash_login"; echo "$HOME/.profile"; echo "$HOME/.bashrc"
+}
+has_block() { [ -f "$1" ] && grep -qxF -e "$MARK_BEGIN" -e "$OLD_MARK_BEGIN" "$1"; }
+# Does the block in $1 run this store's engine? (Not some other store's.)
+block_is_ours() {
+  local hp=$S/_homedir/homedir
+  case $hp in "$HOME"/*) hp="\$HOME/${hp#"$HOME"/}" ;; esac
+  awk -v B="$MARK_BEGIN" -v E="$MARK_END" -v B2="$OLD_MARK_BEGIN" -v E2="$OLD_MARK_END" \
+    '$0==B||$0==B2{p=1} p{print} $0==E||$0==E2{p=0}' "$1" | grep -qF -e "\"$hp\"" -e "\"$S/_homedir/homedir\""
+}
+
+# Write new content into a file, through a symlink if it is one (never
+# replacing the link with a plain file).
+write_through() {
+  local file=$1 tmp=$2
+  if [ -L "$file" ] && [ ! -e "$file" ]; then rm -f "$tmp"; die "$(tilde "$file") is a symlink to a missing file ($(readlink "$file"))"; fi
+  if cmp -s "$tmp" "$file"; then rm -f "$tmp"; return 1; fi
+  mkdir -p "$(dirname "$file")" || { rm -f "$tmp"; die "cannot create the folder for $(tilde "$file")"; }
+  cat "$tmp" > "$file" || { rm -f "$tmp"; die "cannot write $(tilde "$file")"; }
+  rm -f "$tmp"
+  return 0
+}
+# Edit the marked block of a startup file: mode replace (install) or remove.
+edit_block() {
+  local file=$1 mode=$2 block=$3 tmp nb ne
+  if [ -f "$file" ]; then
+    nb=$(grep -cxF -e "$MARK_BEGIN" -e "$OLD_MARK_BEGIN" "$file"); ne=$(grep -cxF -e "$MARK_END" -e "$OLD_MARK_END" "$file")
+    if [ "$nb" != "$ne" ] || [ "$nb" -gt 1 ]; then die "the homedir block in $(tilde "$file") is damaged; fix it by hand"; fi
+  fi
+  tmp=$(mk_tmp homedir-hook) || die "cannot make a temporary file"
+  { [ -f "$file" ] && cat "$file"; } | HD_B="$MARK_BEGIN" HD_E="$MARK_END" HD_B2="$OLD_MARK_BEGIN" HD_E2="$OLD_MARK_END" \
+      HD_BLOCK="$block" HD_MODE="$mode" awk '
+    function flush() { while (held > 0) { print ""; held-- } }
+    BEGIN { B = ENVIRON["HD_B"]; E = ENVIRON["HD_E"]; B2 = ENVIRON["HD_B2"]; E2 = ENVIRON["HD_E2"]
+            mode = ENVIRON["HD_MODE"]; block = ENVIRON["HD_BLOCK"] }
+    skip { if ($0 == E || $0 == E2) skip = 0; next }
+    $0 == B || $0 == B2 { if (mode == "remove" && held > 0) held--; flush(); skip = 1
+              if (mode == "replace" && !done) { print block; done = 1 }; next }
+    $0 == "" { held++; next }
+    { flush(); print }
+    END { flush(); if (mode == "replace" && !done) { if (NR > 0) print ""; print block } }' > "$tmp"
+  write_through "$file" "$tmp"
+}
+
+cmd_hook() {
+  local sub=$1 sh= f changed= any=
+  shift
+  while [ $# -gt 0 ]; do
+    case $1 in --shell) sh=$2; shift ;; --shell=*) sh=${1#--shell=} ;; *) die "usage: homedir hook install [--shell bash|zsh|fish] | remove | status" ;; esac
+    shift
+  done
+  need_store
+  [ -n "$sh" ] || sh=$(login_shell)
+  case $sub in
+    install) hook_install "$sh" ;;
+    remove) hook_remove "" || echo "no homedir hook installed" ;;
+    status)
+      echo "login shell: $sh"
+      while IFS= read -r f; do has_block "$f" && { echo "installed in $(tilde "$f")"; any=1; }; done <<EOF
+$(hook_candidates)
+EOF
+      if [ -z "$any" ]; then
+        if f=$(hook_file "$sh"); then echo "not installed (would go in $(tilde "$f"))"; else echo "not installed"; fi
+      fi ;;
+    *) die "usage: homedir hook install [--shell bash|zsh|fish] | remove | status" ;;
+  esac
+}
+hook_install() {
+  local sh=$1 f block tmp
+  if ! f=$(hook_file "$sh"); then
+    hook_cmd_path
+    echo "homedir: $sh is not a shell the hook knows. Add this line to its interactive startup file:"
+    echo "  /bin/bash \"$HP\" auto"
+    return 0
+  fi
+  block=$(hook_block "$sh") || exit 1
+  if [ -n "$DRY" ]; then
+    if [ "$sh" = fish ]; then [ -f "$f" ] && cmp -s "$f" <(printf '%s\n' "$block") && { echo "hook already installed in $(tilde "$f")"; return 0; }
+    else has_block "$f" && [ "$(awk -v B="$MARK_BEGIN" -v E="$MARK_END" '$0==B{p=1} p{print} $0==E{p=0}' "$f")" = "$block" ] && { echo "hook already installed in $(tilde "$f")"; return 0; }
+    fi
+    echo "would add the homedir hook to $(tilde "$f")$([ -L "$f" ] && echo " (writing through its symlink)")"
+    return 0
+  fi
+  if [ "$sh" = fish ]; then
+    tmp=$(mk_tmp homedir-hook) || die "cannot make a temporary file"
+    printf '%s\n' "$block" > "$tmp"
+    if write_through "$f" "$tmp"; then echo "installed the hook in $(tilde "$f")"; else echo "hook already installed in $(tilde "$f")"; fi
+  else
+    if edit_block "$f" replace "$block"; then echo "installed the hook in $(tilde "$f")"; else echo "hook already installed in $(tilde "$f")"; fi
+  fi
+}
+# Remove the hook from every startup file that has it; with $1 = ours, only
+# blocks that run this store's engine (others are reported). Returns 1 when
+# there was nothing to remove.
+hook_remove() {
+  local only=$1 f any=
+  while IFS= read -r f; do
+    has_block "$f" || continue
+    if [ -n "$only" ]; then
+      if ! block_is_ours "$f"; then echo "left the homedir hook in $(tilde "$f"): it runs another store's engine"; continue; fi
+      # Never edit the store: a startup file still linked into it stays as is.
+      phys_path "$f"; local pf=$R; phys_path "$S"
+      case $pf in "$R"/*)
+        if [ -n "$DRY" ]; then echo "would remove the homedir hook from $(tilde "$f") once it is a real file again"; any=1
+        else echo "left the homedir hook in $(tilde "$f"): that file is still a link into the store"; fi
+        continue ;;
+      esac
+    fi
+    any=1
+    if [ -n "$DRY" ]; then echo "would remove the homedir hook from $(tilde "$f")"; continue; fi
+    case $f in
+      */conf.d/homedir-sync.fish)
+        if [ -L "$f" ]; then edit_block "$f" remove "" || true
+        else rm -f "$f"; fi ;;
+      *) edit_block "$f" remove "" || true ;;
+    esac
+    echo "removed the hook from $(tilde "$f")"
+  done <<EOF
+$(hook_candidates)
+EOF
+  [ -n "$any" ]
+}
+hook_installed_file() {
+  local f
+  # The login shell's own startup file first: the other shells' files may hold
+  # a hook too (a synced fish config reaches a zsh machine).
+  f=$(hook_file "$(login_shell)" 2>/dev/null) && has_block "$f" && { echo "$f"; return 0; }
+  while IFS= read -r f; do has_block "$f" && { echo "$f"; return 0; }; done <<EOF
+$(hook_candidates)
+EOF
+  return 1
+}
+
+# ------------------------------------------------------------------ auto ----
+
+# Called by the shell hook at every interactive shell start: return at once
+# unless the last sync is older than SYNC_INTERVAL_HOURS; then start sync in
+# the background, niced, with its output appended to the log. Prints nothing.
+cmd_auto() {
+  exec </dev/null >/dev/null 2>&1
+  [ -n "$S" ] || S=$(find_existing_store) || exit 0
+  [ -f "$S/manifest.tsv" ] || exit 0
+  load_conf
+  if [ -f "$STAMP" ] && [ -n "$(find "$STAMP" -mmin -$((SYNC_INTERVAL_HOURS * 60)) 2>/dev/null)" ]; then exit 0; fi
+  mkdir -p "$STATE_DIR" "${LOG_FILE%/*}" || exit 0
+  touch "$STAMP" || exit 0
+  ( trap '' HUP; exec nice -n 10 /bin/bash "$SELF" --store "$S" sync ) >>"$LOG_FILE" 2>&1 </dev/null &
+  exit 0
+}
+
+# ---------------------------------------------------------------- relink ----
+
+# A linked file that a program replaced with a plain file: put the link back.
+#   identical to the store's file   -> just restore the symlink
+#   differs, newer than the store's -> save the store's version under
+#       _homedir/replaced/, write the home file's content into the store,
+#       restore the symlink
+#   differs, older                  -> set the home file aside as
+#       <name>.pre-homedir, restore the symlink
+# Folders are only reported. Returns 1 when something failed.
+relink_one() {
+  local rel=$1 dst=$2 home="$HOME/$1" st="$S/$2" tmp saved ts
+  if [ -d "$home" ] || [ -d "$st" ]; then
+    log "WARNING ~/$rel is no longer a symlink to the store; folders are not relinked automatically. Compare it with $(tilde "$st") and fix by hand."
+    return 0
+  fi
+  if [ ! -f "$st" ]; then
+    log "WARNING ~/$rel is a plain file and the store has no $dst; left alone"
+    return 0
+  fi
+  tmp="$home.homedir-tmp.$$"
+  if cmp -s "$home" "$st"; then
+    if [ -n "$DRY" ]; then echo "would relink ~/$rel (identical to the store's file)"; return 0; fi
+    mv "$home" "$tmp" && ln -s "$st" "$home" && rm -f "$tmp" && { log "relinked ~/$rel (a program had replaced the link with an identical file)"; return 0; }
+    [ -e "$home" ] || mv "$tmp" "$home"
+    log_err "could not relink ~/$rel"; return 1
+  fi
+  if [ "$home" -nt "$st" ]; then
+    ts=$(date +%Y%m%d-%H%M%S)
+    saved="$S/_homedir/replaced/$dst.$ts"
+    if [ -n "$DRY" ]; then echo "would save the store's $dst as _homedir/replaced/$dst.$ts, put the newer ~/$rel into the store and relink it"; return 0; fi
+    mkdir -p "${saved%/*}" && cp -p "$st" "$saved" || { log_err "could not save the store's version of $dst; ~/$rel left alone"; return 1; }
+    atomic_copy "$home" "$st" || { log_err "could not write ~/$rel into the store; left alone"; return 1; }
+    if mv "$home" "$tmp" && ln -s "$st" "$home"; then
+      rm -f "$tmp"
+    else
+      [ -e "$home" ] || mv "$tmp" "$home"
+      log_err "could not relink ~/$rel (its content is in the store)"; return 1
+    fi
+    prune_replaced "$dst"
+    log "relinked ~/$rel: the program's newer version is now in the store; the previous one is saved as _homedir/replaced/$dst.$ts"
+    return 0
+  fi
+  aside_name "$home"
+  if [ -n "$DRY" ]; then echo "would set ~/$rel aside as ${R##*/} (older than the store's file) and relink it"; return 0; fi
+  local aside=$R
+  if mv "$home" "$aside" && ln -s "$st" "$home"; then
+    log "relinked ~/$rel: the store's file is newer (changed on another machine?); the local file was set aside as ~/${aside#"$HOME"/}"
+    return 0
+  fi
+  [ -e "$home" ] || mv "$aside" "$home"
+  log_err "could not relink ~/$rel"; return 1
+}
+prune_replaced() {
+  local dst=$1 dir base n=0 f
+  dir="$S/_homedir/replaced/$dst"; base=${dir##*/}; dir=${dir%/*}
+  ls -1 "$dir" 2>/dev/null | grep -E "^$(printf '%s' "$base" | sed 's/[][\.*^$+?(){}|/]/\\&/g')\.[0-9]{8}-[0-9]{6}$" | sort -r |
+  while IFS= read -r f; do
+    n=$((n + 1))
+    [ $n -gt 5 ] && rm -f "$dir/$f" && log "removed old saved version _homedir/replaced/${dst%/*}/$f"
+  done
+  return 0
+}
+
+cmd_relink() {
+  need_store; load_manifest
+  local rel= i=0 rc=0 n=0
+  if [ -n "$1" ]; then
+    norm_rel "$1"; rel=$R
+    man_find "$rel" && [ "${MM[MI]}" = link ] || die "~/$rel is not a link row"
+  fi
+  while [ $i -lt $MN ]; do
+    if [ "${MM[i]}" = link ] && { [ -z "$rel" ] || [ "${MS[i]}" = "$rel" ]; }; then
+      local h="$HOME/${MS[i]}"
+      if [ ! -L "$h" ] && [ -e "$h" ]; then relink_one "${MS[i]}" "${MD[i]}" || rc=1; n=$((n + 1)); fi
+    fi
+    i=$((i + 1))
+  done
+  [ $n -gt 0 ] || echo "nothing to relink"
+  return $rc
+}
+
+# ------------------------------------------------------------------ sync ----
+
+cmd_sync() {
+  [ $# -eq 0 ] || die "usage: homedir sync"
+  need_store; load_manifest; load_catalog
+  local rc=0 i h st b bf tmp err lock="$STATE_DIR/sync.lock"
+  SYNC_LOCK=$lock
+  if [ -z "$DRY" ]; then
+    mkdir -p "$STATE_DIR"
+    if ! mkdir "$lock" 2>/dev/null; then
+      # A lock older than two hours is left over from a sync that died.
+      if [ -n "$(find "$lock" -maxdepth 0 -mmin +120 2>/dev/null)" ] && rmdir "$lock" 2>/dev/null && mkdir "$lock" 2>/dev/null; then :
+      else log "another sync is running; skipped"; return 0; fi
+    fi
+    trap 'rmdir "$SYNC_LOCK" 2>/dev/null' EXIT
+  fi
+  log "sync started: $(tilde "$S")"
+  i=0
+  while [ $i -lt $MN ]; do
+    h="$HOME/${MS[i]}" st="$S/$(row_store $i)"
+    case ${MM[i]} in
+      link)
+        if [ -L "$h" ]; then
+          if ! [ "$h" -ef "$st" ]; then
+            if [ -e "$st" ] || [ -L "$st" ]; then log "WARNING ~/${MS[i]} points to $(readlink "$h"), not to the store"
+            else log "WARNING $(tilde "$st") is missing from the store (has the sync service finished downloading it?)"; fi
+          fi
+        elif [ -e "$h" ]; then
+          if [ "$RELINK" = 1 ]; then relink_one "${MS[i]}" "${MD[i]}" || rc=1
+          else log "WARNING ~/${MS[i]} was replaced by a plain file; it no longer syncs. Run: homedir relink ~/${MS[i]}"; fi
+        elif [ -e "$st" ]; then
+          if [ -n "$DRY" ]; then echo "would link ~/${MS[i]} (new in the store)"
+          elif mkdir -p "${h%/*}" && ln -s "$st" "$h"; then log "linked ~/${MS[i]} (added on another machine)"
+          else log_err "could not link ~/${MS[i]}"; rc=1; fi
+        else
+          log "WARNING $(tilde "$st") is missing from the store (has the sync service finished downloading it?)"
+        fi ;;
+      copy)
+        if [ -L "$h" ]; then
+          log "note: ~/${MS[i]} is a symlink, so its copy row is pointless; snapshot left as it is"
+        elif [ ! -e "$h" ]; then
+          log "note: ~/${MS[i]} is missing; its snapshot is kept (restore copies it back)"
+        elif [ ! -f "$h" ]; then
+          log_err "~/${MS[i]} is not a regular file"; rc=1
+        elif ! cmp -s "$h" "$st"; then
+          if [ -n "$DRY" ]; then echo "would copy ~/${MS[i]}"; legacy_cleanup "${MD[i]}"
+          elif err=$(atomic_copy "$h" "$st" 2>&1); then log "copied ~/${MS[i]}"; legacy_cleanup "${MD[i]}"
+          else log_lines "" "$err"; log_err "could not copy ~/${MS[i]}"; rc=1; fi
+        else
+          legacy_cleanup "${MD[i]}"
+        fi ;;
+    esac
+    i=$((i + 1))
+  done
+  perms_record || { log_err "could not record permissions"; rc=1; }
+  record_machine || { log_err "could not update machines.tsv"; rc=1; }
+  if [ "$BREWFILE" = 1 ] && b=$(brew_bin); then
+    tmp=$(mk_tmp homedir-brewfile)
+    if err=$(HOMEBREW_NO_AUTO_UPDATE=1 "$b" bundle dump --force --file="$tmp" 2>&1); then
+      bf=copies/$(this_machine_dir)/Brewfile
+      if ! cmp -s "$tmp" "$S/$bf"; then
+        if [ -n "$DRY" ]; then echo "would refresh $bf"; legacy_cleanup copies/Brewfile
+        elif mkdir -p "$S/${bf%/*}" && cp "$tmp" "$S/$bf" && chmod 644 "$S/$bf"; then log "refreshed $bf"; legacy_cleanup copies/Brewfile
+        else log_err "could not write $bf"; rc=1; fi
+      else
+        legacy_cleanup copies/Brewfile
+      fi
+    else
+      log_lines "brew: " "$err"; log_err "brew bundle dump failed"; rc=1
+    fi
+    rm -f "$tmp"
+  fi
+  do_backup "" || rc=1
+  if [ -z "$DRY" ]; then
+    if tmpl_path guide.template.html >/dev/null; then
+      err=$(write_guide "$S/guide.html" 2>&1) || { log_lines "guide: " "$err"; log_err "could not write guide.html"; rc=1; }
+    fi
+    printf '%s %s\n' "$(now_ts)" "$([ $rc = 0 ] && echo ok || echo errors)" > "$STATE_DIR/last-sync"
+  fi
+  if [ $rc = 0 ]; then log "sync finished"; else log "sync finished with errors"; fi
+  return $rc
+}
+
+# -------------------------------------------------------------- templates ---
+
+tmpl_path() {
+  local f
+  for f in "$SELF_DIR/$1" "$SELF_DIR/../assets/$1"; do [ -f "$f" ] && { echo "$f"; return 0; }; done
+  return 1
+}
+# Replace the one line whose whole content is __HOMEDIR_DATA__ with the JSON
+# in file $2 (one line). Writes $3.
+fill_template() {
+  local tmpl=$1 json=$2 out=$3 n tmp
+  n=$(grep -c -x '[[:space:]]*__HOMEDIR_DATA__[[:space:]]*' "$tmpl")
+  [ "$n" = 1 ] || { echo "homedir: $tmpl must have exactly one __HOMEDIR_DATA__ line (has $n)" >&2; return 1; }
+  tmp=$(mk_tmp homedir-page) || return 1
+  HD_JSON="$json" LC_ALL=C awk '
+    /^[ \t]*__HOMEDIR_DATA__[ \t]*$/ { while ((getline l < ENVIRON["HD_JSON"]) > 0) print l; next }
+    { print }' "$tmpl" > "$tmp" || { rm -f "$tmp"; return 1; }
+  chmod 644 "$tmp"
+  mv -f "$tmp" "$out"
+}
+
+# ------------------------------------------------------------- guide JSON ---
+
+guide_json() {
+  local o i t sec f size h u a b shf sh
+  sh=$(login_shell)
+  shf=$(hook_installed_file) || shf=
+  o='{"schema":1,"generated":'; js "$(date '+%Y-%m-%dT%H:%M:%S')"; o=$o$JS
+  js "$(this_user)"; o=$o',"user":'$JS
+  js "$(this_host)"; o=$o',"host":'$JS
+  js "$HOME"; o=$o',"home":'$JS
+  js "$(tilde "$S")"; o=$o',"store":'$JS
+  js "$(icloud_state)"; o=$o',"icloud":'$JS
+  store_service "$S"
+  o=$o',"os":"'$OS'","in_icloud":'$([ "$SVC" = "iCloud Drive" ] && echo true || echo false)
+  js "$SVC"; o=$o',"service":'$JS
+  js "$sh"; o=$o',"shell":'$JS
+  js "$([ -n "$shf" ] && tilde "$shf")"; o=$o',"hook_file":'$JS
+  js "$(tilde "$S/_homedir/homedir")"; o=$o',"command":'$JS
+  o=$o',"interval_hours":'$SYNC_INTERVAL_HOURS',"keep_latest":'$KEEP_LATEST',"keep_ages":['
+  o=$o$(echo $KEEP_AGES | tr ' ' ',')']'
+  # The guide mentions the Brewfile only when this setup really keeps one: brew
+  # is installed here, or a Brewfile snapshot already sits in the store.
+  local bfg=$BREWFILE
+  if [ "$bfg" = 1 ] && ! brew_bin >/dev/null 2>&1 && ! snap_find copies/Brewfile; then bfg=0; fi
+  jbool "$bfg"; o=$o',"brewfile":'$JS
+  jbool "$RELINK"; o=$o',"relink":'$JS
+  if agents_doc_ours AGENTS.md && man_find AGENTS.md; then o=$o',"agents_doc":true'; else o=$o',"agents_doc":false'; fi
+  js "$(readme_path)"; o=$o',"readme":'$JS
+  js "$(tilde "$LOG_FILE")"; o=$o',"log":'$JS
+  js "$(tilde "$STAMP")"; o=$o',"stamp":'$JS
+  o=$o',"entries":['
+  i=0
+  while [ $i -lt $MN ]; do
+    [ $i -gt 0 ] && o=$o,
+    js "${MM[i]}"; o=$o'{"mode":'$JS
+    js "${MS[i]}"; o=$o',"home":'$JS
+    if [ "${MM[i]}" = alias ]; then
+      js "${MD[i]}"; o=$o',"target":'$JS'}'
+    else
+      js "$(row_store $i)"; o=$o',"store":'$JS
+      if [ -d "$S/$(row_store $i)" ]; then t=dir; else t=file; fi
+      sec=0; cat_lookup "${MS[i]}" && sec=${CS[CI]}
+      jbool "$sec"; o=$o',"type":"'$t'","secret":'$JS'}'
+    fi
+    i=$((i + 1))
+  done
+  o=$o'],"backups":['
+  t=
+  for f in $(backup_list); do
+    size=$(size_of "$S/backups/$f"); size=${size:-0}
+    o=$o$t'{"name":"'$f'","size":'$size'}'; t=,
+  done
+  o=$o'],"machines":['
+  t=
+  if [ -f "$S/_homedir/machines.tsv" ]; then
+    while IFS="$TAB" read -r h u a b || [ -n "$h" ]; do
+      case $h in ''|'#'*) continue ;; esac
+      js "$h"; o=$o$t'{"host":'$JS; js "$u"; o=$o',"user":'$JS
+      js "$a"; o=$o',"first":'$JS; js "$b"; o=$o',"last":'$JS'}'; t=,
+    done < "$S/_homedir/machines.tsv"
+  fi
+  printf '%s]}\n' "$o"
+}
+write_guide() {
+  local out=$1 tmpl tmp
+  tmpl=$(tmpl_path guide.template.html) || { echo "homedir: no guide.template.html next to the engine" >&2; return 1; }
+  load_manifest; load_catalog
+  tmp=$(mk_tmp homedir-guide) || return 1
+  guide_json > "$tmp"
+  fill_template "$tmpl" "$tmp" "$tmp.html" || { rm -f "$tmp" "$tmp.html"; return 1; }
+  rm -f "$tmp"
+  # Leave the page alone when only the "generated" time would change.
+  local strip='s/^{"schema":1,"generated":"[^"]*"//'
+  if [ -f "$out" ] && [ "$(sed "$strip" "$out" | hash_stdin)" = "$(sed "$strip" "$tmp.html" | hash_stdin)" ]; then
+    rm -f "$tmp.html"; return 0
+  fi
+  mv -f "$tmp.html" "$out"
+}
+cmd_guide() {
+  local out=${1:-}
+  need_store
+  if [ -z "$out" ]; then out="$S/guide.html"; else abspath "$out"; out=$R; fi
+  [ -n "$DRY" ] && { echo "would write $(tilde "$out")"; return 0; }
+  write_guide "$out" || exit 1
+  echo "$out"
+}
+
+# ------------------------------------------------------------------- scan ---
+
+# Collect one candidate. $1 rel, $2 catalog index or -1.
+SEEN=$NL
+scan_consider() {
+  local rel=$1 ci=$2 abs="$HOME/$1" a= rest=$1 c type size rec reason name group secret warn tracked= modes decide=false link
+  case $SEEN in *"$NL$rel$NL"*) return ;; esac
+  while :; do
+    case $rest in */*) c=${rest%%/*}; rest=${rest#*/} ;; *) break ;; esac
+    a=${a:+$a/}$c
+    [ -L "$HOME/$a" ] && return
+  done
+  man_find "$rel" && tracked=${MM[MI]}
+  if [ -L "$abs" ]; then
+    link=$(readlink "$abs")
+    if [ "$tracked" != link ] && [ "$tracked" != alias ]; then
+      # A symlink to elsewhere: may become an alias (decided after all are seen).
+      PEND[PN]=$rel PENDCI[PN]=$ci PN=$((PN + 1)); SEEN=$SEEN$rel$NL
+      return
+    fi
+  elif [ ! -f "$abs" ] && [ ! -d "$abs" ]; then
+    return
+  fi
+  SEEN=$SEEN$rel$NL
+  if [ -d "$abs" ]; then type=dir; size=$(dir_kb "$abs"); [ -n "$size" ] && size=$((size * 1024)); else type=file; size=$(size_of "$abs"); fi
+  [ -n "$size" ] || size=0
+  secret=0 warn=
+  if [ "$ci" -ge 0 ]; then
+    group=${CG[ci]} name=${CNM[ci]} reason=${CR[ci]} rec=${CT[ci]} secret=${CS[ci]} warn=${CW[ci]}
+  else
+    group=Other name=$rel rec=skip
+    case $rel in
+      .config/*) reason="Settings folder of a program the catalog does not know. Usually fine to link if you edit it yourself." ;;
+      *) reason="Not in the catalog. Check what it is before you sync it." ;;
+    esac
+    case $rel in
+      *[Tt]oken*|*[Ss]ecret*|*[Cc]redential*|*[Pp]assword*|*.pem|*.key|*auth*.json)
+        secret=1; warn="The name suggests it holds a secret." ;;
+    esac
+  fi
+  if [ "$type" = dir ]; then modes='["link","skip"]'; else modes='["link","copy","skip"]'; fi
+  case $rec in
+    never|never-whole) rec=skip; modes='["skip"]' ;;
+    skip) [ "$ci" -ge 0 ] && modes='["skip"]' ;;
+    copy) decide=true; [ "$type" = dir ] && rec=link ;;
+  esac
+  if [ "$type" = dir ] && [ "$tracked" != link ] && [ "$modes" != '["skip"]' ]; then
+    if [ -n "$(find "$abs" \( -type s -o -type p \) -print 2>/dev/null | head -n 1)" ]; then
+      rec=skip modes='["skip"]' decide=false
+      warn="Contains sockets or pipes, which cannot be synced. Pick single items inside it instead."
+    elif [ "$size" -gt 52428800 ] && [ "$ci" -lt 0 ]; then
+      warn="Large ($((size / 1048576)) MB): probably data or caches rather than settings."
+    fi
+  fi
+  [ -n "$tracked" ] && rec=$tracked
+  scan_push "$rel" "$type" "$size" "$group" "$name" "$rec" "$reason" "$secret" "$warn" "$tracked" "$modes" "$decide" ""
+}
+scan_push() {
+  XP[XN]=$1 XT[XN]=$2 XS[XN]=$3 XG[XN]=$4 XNM[XN]=$5 XR[XN]=$6 XRS[XN]=$7 XSE[XN]=$8 XW[XN]=$9
+  XTR[XN]=${10} XM[XN]=${11} XD[XN]=${12} XA[XN]=${13} XPV[XN]= XPW[XN]=
+  XN=$((XN + 1))
+}
+scan_index() { local i=0; while [ $i -lt $XN ]; do [ "${XP[i]}" = "$1" ] && { XI=$i; return 0; }; i=$((i + 1)); done; return 1; }
+
+cmd_scan() {
+  local fmt=text out= i m rel st exists=false state prev=
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --json) fmt=json ;;
+      --html) fmt=html; out=$2; [ -n "$out" ] || die "--html needs an output file"; shift ;;
+      --previous) prev=$2; [ -n "$prev" ] || die "--previous needs a manifest.tsv"; shift ;;
+      --previous=*) prev=${1#--previous=} ;;
+      *) die "usage: homedir scan [--store DIR] [--previous MANIFEST] [--json | --html OUT]" ;;
+    esac
+    shift
+  done
+  if [ -n "$prev" ]; then
+    abspath "$prev"; prev=$R
+    [ -f "$prev" ] && [ -r "$prev" ] || die "cannot read the previous manifest $prev"
+  fi
+  state=$(icloud_state)
+  if [ "$MODE" = store ]; then :
+  elif [ -n "$STORE_ARG" ]; then abspath "$STORE_ARG"; S=$R
+  else S=$(find_existing_store) || S=$(default_store "$state"); fi
+  [ -f "$S/manifest.tsv" ] && exists=true
+  load_conf; load_catalog; load_manifest
+  XN=0 PN=0
+  local IFS=
+  shopt -s nullglob
+  # 1. Everything the catalog knows: link, copy and skip rows, plus the
+  #    never rows worth seeing (secrets, and state folders outside "Other"),
+  #    which are offered only as "Don't sync".
+  i=0
+  while [ $i -lt $CN ]; do
+    local show=
+    case ${CT[i]} in
+      link|copy|skip) show=1 ;;
+      never) [ "${CS[i]}" = 1 ] && show=1 ;;
+      never-whole) [ "${CG[i]}" != Other ] && show=1 ;;
+    esac
+    case $show in
+      1)
+        for m in "$HOME"/${CP[i]}; do
+          rel=${m#"$HOME"/}
+          cat_lookup "$rel"; [ $CI = $i ] || continue
+          scan_consider "$rel" $i
+        done ;;
+    esac
+    i=$((i + 1))
+  done
+  # 2. Unknown dotfiles in ~ and entries in ~/.config.
+  for m in "$HOME"/.[!.]* "$HOME"/..?* "$HOME"/.config/*; do
+    rel=${m#"$HOME"/}
+    [ "$rel" = .config ] && continue
+    cat_lookup "$rel" && continue
+    cat_is_container "$rel" && continue
+    scan_consider "$rel" -1
+  done
+  # 3. Tracked rows the steps above did not reach.
+  i=0
+  while [ $i -lt $MN ]; do
+    cat_lookup "${MS[i]}" && scan_consider "${MS[i]}" $CI || scan_consider "${MS[i]}" -1
+    i=$((i + 1))
+  done
+  shopt -u nullglob
+  unset IFS
+  scan_aliases
+  PV_FILE=
+  [ -n "$prev" ] && scan_previous "$prev"
+  case $fmt in
+    text) scan_text ;;
+    json) scan_json "$state" "$exists" ;;
+    html)
+      local tmpl tmp
+      tmpl=$(tmpl_path select.template.html) || die "no select.template.html found next to the engine"
+      tmp=$(mk_tmp homedir-scan) || die "cannot make a temporary file"
+      scan_json "$state" "$exists" > "$tmp"
+      abspath "$out"; out=$R
+      fill_template "$tmpl" "$tmp" "$out" || { rm -f "$tmp"; exit 1; }
+      rm -f "$tmp"
+      echo "$out" ;;
+  esac
+}
+# Symlinks that lead to another home path which is tracked or a candidate, and
+# candidate files with identical content: propose an alias.
+scan_aliases() {
+  local i j p abs link tgt trel text ci rec reason
+  i=0
+  while [ $i -lt $PN ]; do
+    p=${PEND[i]} ci=${PENDCI[i]} abs="$HOME/${PEND[i]}"
+    link=$(readlink "$abs")
+    alias_target "$abs" "$link"; tgt=$R
+    case $tgt in
+      "$HOME"/*)
+        trel=${tgt#"$HOME"/}
+        if man_find "$trel" || scan_index "$trel"; then
+          case $link in /*) relpath "${abs%/*}" "$tgt"; text=$R ;; *) text=$link ;; esac
+          if [ -d "$abs" ]; then t=dir; else t=file; fi
+          local g=Other n=$p r
+          [ "$ci" -ge 0 ] && g=${CG[ci]} n=${CNM[ci]}
+          r="Already a second name for ~/$trel. Keep it that way on every machine."
+          if [ "$t" = dir ]; then m='["alias","link","skip"]'; else m='["alias","link","copy","skip"]'; fi
+          scan_push "$p" "$t" "$(size_of "$abs" || echo 0)" "$g" "$n" alias "$r" 0 "" "" "$m" false "$text"
+        fi ;;
+    esac
+    i=$((i + 1))
+  done
+  # Identical files: the later one becomes an alias of the earlier one.
+  local n0=$XN
+  i=0
+  while [ $i -lt $n0 ]; do
+    if [ "${XT[i]}" = file ] && [ "${XS[i]}" -gt 0 ] && [ -z "${XTR[i]}" ] && [ "${XR[i]}" != alias ] && [ "${XM[i]}" != '["skip"]' ]; then
+      j=0
+      while [ $j -lt $i ]; do
+        if [ "${XT[j]}" = file ] && [ "${XS[j]}" = "${XS[i]}" ] && [ "${XR[j]}" != alias ] && [ "${XM[j]}" != '["skip"]' ] \
+           && cmp -s "$HOME/${XP[i]}" "$HOME/${XP[j]}"; then
+          relpath "$(dirname "$HOME/${XP[i]}")" "$HOME/${XP[j]}"
+          XA[i]=$R XR[i]=alias XD[i]=false XM[i]='["alias","link","copy","skip"]'
+          XRS[i]="Same content as ~/${XP[j]}. Make it a second name for that file, so both always match."
+          break
+        fi
+        j=$((j + 1))
+      done
+    fi
+    i=$((i + 1))
+  done
+}
+# A home path from someone else's manifest, cleaned without dying. Sets R
+# (empty when unusable).
+prev_rel() {
+  local p=$1 out= c rest
+  case $p in "~/"*) p=${p#"~/"} ;; "$HOME/"*) p=${p#"$HOME/"} ;; /*) R=; return ;; esac
+  rest=$p
+  while [ -n "$rest" ]; do
+    case $rest in */*) c=${rest%%/*}; rest=${rest#*/} ;; *) c=$rest; rest= ;; esac
+    case $c in ''|.) ;; ..) R=; return ;; *) out=${out:+$out/}$c ;; esac
+  done
+  R=$out
+}
+mode_word() { case $1 in link) echo Link ;; copy) echo Copy ;; alias) echo Alias ;; *) echo "$1" ;; esac; }
+# Can ~/$1 become an alias with link text $2, as "add alias" would allow?
+# Sets WHY to the reason when not.
+alias_allowed() {
+  local rel=$1 text=$2 abs="$HOME/$1" a= rest=$1 c tgt
+  WHY=
+  while :; do
+    case $rest in */*) c=${rest%%/*}; rest=${rest#*/} ;; *) break ;; esac
+    a=${a:+$a/}$c
+    [ -L "$HOME/$a" ] && { WHY="It is inside ~/$a, which is a symlink."; return 1; }
+  done
+  alias_target "$abs" "$text"; tgt=$R
+  [ "$tgt" = "$abs" ] && { WHY="The link text points at the file itself."; return 1; }
+  if [ -L "$abs" ]; then
+    [ "$(readlink "$abs")" = "$text" ] || { WHY="It is now a symlink to $(readlink "$abs"), not to $text."; return 1; }
+  elif [ -d "$abs" ]; then
+    WHY="It is a folder now; an alias replaces only a file identical to its target."; return 1
+  elif [ -e "$abs" ]; then
+    [ -f "$tgt" ] && cmp -s "$abs" "$tgt" || { WHY="It is a file that differs from $text; merge them by hand first."; return 1; }
+  fi
+  return 0
+}
+# Fold a manifest.tsv of an earlier setup into the candidates: mark matches
+# with the previous mode, add the other rows that still exist (aliases always)
+# as group "From your previous setup", list the rest as missing.
+scan_previous() {
+  local file=$1 m p d rel abs k n0 why ci a rest c
+  PV_FILE=$file PV_ROWS=0 PV_MATCHED=0 PV_MISSING=
+  while IFS="$TAB" read -r m p d || [ -n "$m" ]; do
+    case $m in link|copy|alias) ;; *) continue ;; esac
+    PV_ROWS=$((PV_ROWS + 1))
+    prev_rel "$p"; rel=$R
+    [ -n "$rel" ] || continue
+    # The files the skill manages itself are made again by the new setup.
+    case $m:$rel:$d in
+      *:README.homedir.md:*|link:AGENTS.md:AGENTS.md|alias:CLAUDE.md:AGENTS.md) continue ;;
+    esac
+    abs="$HOME/$rel" why=
+    if scan_index "$rel"; then
+      k=$XI
+      PV_MATCHED=$((PV_MATCHED + 1))
+      XPV[k]=$m
+      if [ -n "${XTR[k]}" ]; then :
+      elif [ "$m" = alias ]; then
+        if [ "${XR[k]}" = alias ] && [ "${XA[k]}" = "$d" ]; then :
+        elif alias_allowed "$rel" "$d"; then
+          XA[k]=$d
+          case ${XM[k]} in *'"alias"'*) ;; *) XM[k]='["alias",'${XM[k]#[} ;; esac
+        else
+          XPW[k]=$WHY
+        fi
+      else
+        case ${XM[k]} in
+          *"\"$m\""*) ;;
+          *) if [ "$m" = copy ] && [ "${XT[k]}" = dir ]; then why="It is a folder now; copy works for single files only."
+             else why=${XW[k]:-${XRS[k]}}; fi
+             XPW[k]="$(mode_word "$m") is not offered for it now. $why" ;;
+        esac
+      fi
+      continue
+    fi
+    if [ "$m" = alias ]; then
+      n0=$XN
+      if alias_allowed "$rel" "$d"; then
+        scan_push "$rel" file 0 "$PREV_GROUP" "$rel" alias "A second name for $d in your previous setup." 0 "" "" '["alias","skip"]' false "$d"
+      else
+        scan_push "$rel" file 0 "$PREV_GROUP" "$rel" skip "A second name for $d in your previous setup." 0 "" "" '["skip"]' false "$d"
+        XPW[n0]="Alias is not possible now. $WHY"
+      fi
+      XPV[n0]=alias
+      continue
+    fi
+    if [ ! -e "$abs" ] && [ ! -L "$abs" ]; then
+      PV_MISSING=$PV_MISSING$rel$NL
+      continue
+    fi
+    n0=$XN
+    if [ -L "$abs" ]; then
+      scan_push "$rel" file 0 "$PREV_GROUP" "$rel" skip "In your previous setup as a $m." 0 "" "" '["skip"]' false ""
+      XPW[n0]="It is still a symlink (to $(readlink "$abs")). Undo the previous setup first (uninstall), then scan again."
+    else
+      ci=-1
+      cat_lookup "$rel" && ci=$CI
+      scan_consider "$rel" $ci
+      if [ $XN = $n0 ]; then
+        scan_push "$rel" file 0 "$PREV_GROUP" "$rel" skip "In your previous setup as a $m." 0 "" "" '["skip"]' false ""
+        why="It is not a regular file or folder, or it is inside a symlinked folder."
+        a= rest=$rel
+        while :; do
+          case $rest in */*) c=${rest%%/*}; rest=${rest#*/} ;; *) break ;; esac
+          a=${a:+$a/}$c; [ -L "$HOME/$a" ] && { why="It is inside ~/$a, which is a symlink."; break; }
+        done
+        XPW[n0]="$(mode_word "$m") is not possible now. $why"
+      else
+        XG[n0]=$PREV_GROUP
+        [ "$ci" -ge 0 ] || XRS[n0]="In your previous setup as a $m. Not in the catalog; check it is still wanted."
+        case ${XM[n0]} in
+          *"\"$m\""*) XR[n0]=$m XD[n0]=false ;;
+          *) if [ "$m" = copy ] && [ "${XT[n0]}" = dir ]; then why="It is a folder now; copy works for single files only."
+             else why=${XW[n0]:-${XRS[n0]}}; fi
+             XPW[n0]="$(mode_word "$m") is not offered for it now. $why" ;;
+        esac
+      fi
+    fi
+    XPV[n0]=$m
+  done < "$file"
+}
+scan_json() {
+  local i o existing= avail=true f b=false priv w in_ic=false svc
+  brew_bin >/dev/null && b=true
+  priv=$(privacy_words "$S")
+  store_service "$S"; svc=$SVC
+  [ "$svc" = "iCloud Drive" ] && in_ic=true
+  for f in AGENTS.md CLAUDE.md; do
+    if [ -e "$HOME/$f" ] || [ -L "$HOME/$f" ]; then
+      agents_doc_ours "$f" && continue
+      existing=$existing${existing:+,}\"$f\"; avail=false
+    fi
+  done
+  o='{"schema":1,"generated":'; js "$(date '+%Y-%m-%dT%H:%M:%S')"; o=$o$JS
+  o=$o',"os":"'$OS'"'
+  js "$(this_user)"; o=$o',"user":'$JS
+  js "$(this_host)"; o=$o',"host":'$JS
+  js "$HOME"; o=$o',"home":'$JS
+  js "$(login_shell)"; o=$o',"shell":'$JS',"interval_hours":'$SYNC_INTERVAL_HOURS
+  js "$(tilde "$S")"; o=$o',"store":{"path":'$JS',"exists":'$2
+  js "$1"; o=$o',"icloud":'$JS',"in_icloud":'$in_ic
+  js "$svc"; o=$o',"service":'$JS'}'
+  if [ -n "$PV_FILE" ]; then
+    js "$(tilde "$PV_FILE")"; o=$o',"previous":{"file":'$JS',"rows":'$PV_ROWS',"matched":'$PV_MATCHED',"missing":['
+    f=
+    while IFS= read -r w; do [ -n "$w" ] || continue; js "$w"; o=$o$f$JS; f=,; done <<EOF
+$PV_MISSING
+EOF
+    o=$o']}'
+  fi
+  o=$o',"features":{"brew":'$b',"agents_doc":{"available":'$avail',"existing":['$existing']}}'
+  o=$o',"candidates":['
+  printf '%s' "$o"
+  i=0
+  while [ $i -lt $XN ]; do
+    o=; [ $i -gt 0 ] && o=,
+    js "${XP[i]}"; o=$o'{"path":'$JS',"type":"'${XT[i]}'","size":'${XS[i]}
+    js "${XG[i]}"; o=$o',"group":'$JS
+    js "${XNM[i]}"; o=$o',"name":'$JS
+    js "${XR[i]}"; o=$o',"recommend":'$JS
+    js "${XRS[i]}"; o=$o',"reason":'$JS
+    jbool "${XSE[i]}"; o=$o',"secret":'$JS
+    w=${XW[i]}
+    [ "${XSE[i]}" = 1 ] && w="${w:+$w }$priv"
+    js "$w"; o=$o',"warn":'$JS
+    js "${XTR[i]}"; o=$o',"tracked":'$JS
+    o=$o',"modes":'${XM[i]}',"decide":'${XD[i]}
+    if [ -n "${XA[i]}" ]; then js "${XA[i]}"; o=$o',"alias_to":'$JS; fi
+    if [ -n "${XPV[i]}" ]; then
+      o=$o',"previous":"'${XPV[i]}'"'
+      if [ -n "${XPW[i]}" ]; then js "${XPW[i]}"; o=$o',"previous_why":'$JS; fi
+    fi
+    printf '%s}' "$o"
+    i=$((i + 1))
+  done
+  printf ']}\n'
+}
+scan_text() {
+  local i r
+  echo "Store: $(tilde "$S") ($(store_words "$S"))"
+  i=0
+  while [ $i -lt $XN ]; do
+    r=${XR[i]}
+    [ "${XD[i]}" = true ] && r="$r?"
+    [ -n "${XTR[i]}" ] && r="[${XTR[i]}]"
+    printf '  %-8s ~/%s  (%s: %s)%s%s\n' "$r" "${XP[i]}" "${XG[i]}" "${XNM[i]}" "${XA[i]:+ -> ${XA[i]}}" \
+      "${XPV[i]:+  [before: ${XPV[i]}${XPW[i]:+, not possible now}]}"
+    i=$((i + 1))
+  done
+  echo "$XN candidates. '?' = you decide between link and copy; [..] = already tracked."
+  if [ -n "$PV_FILE" ]; then
+    echo "Previous setup $(tilde "$PV_FILE"): $PV_ROWS rows, $PV_MATCHED matched a candidate, $(printf '%s' "$PV_MISSING" | grep -c .) not found in the home folder."
+  fi
+}
+
+# ------------------------------------------------------------------- init ---
+
+# Where to read the long description: ~/README.homedir.md when agents-doc
+# linked it into the home folder, otherwise the store's own file.
+readme_path() {
+  if agents_doc_ours README.homedir.md; then echo "~/README.homedir.md"; else tilde "$S/README.homedir.md"; fi
+}
+# The short note for coding agents: the store's AGENTS.md (which ~/AGENTS.md
+# and ~/CLAUDE.md lead to) and "agents-doc print". Agents load it in every
+# session started under ~, so it stays a few lines; the rest is in the README.
+agents_note() {
+  local st rd by
+  st=$(tilde "$S"); rd=$(readme_path)
+  store_service "$S"
+  if [ -n "$SVC" ]; then by="which $SVC syncs to this person's other machines"
+  else by="a folder meant to be synced to this person's other machines"; fi
+  cat <<EOF
+Many config files in this home folder (hidden files such as ~/.zshrc or
+~/.config/...) are symlinks into $st, $by
+and which is backed up daily. Take care when changing hidden config files:
+write through a symlink, never replace one with a new file, and remember that
+a change reaches every machine. Before adding, moving or deleting such files,
+read $rd.
+EOF
+}
+# Replace a generated file with new content, unless the person took it over
+# (deleted the marker line) or nothing changed.
+write_if_generated() {
+  local f=$1 tmp=$2
+  if [ -f "$f" ] && ! grep -qxF "$GEN_MARK" "$f"; then rm -f "$tmp"; return 0; fi
+  if cmp -s "$tmp" "$f"; then rm -f "$tmp"; return 0; fi
+  chmod 644 "$tmp"; mv -f "$tmp" "$f"
+}
+write_agents_doc() {
+  local tmp
+  tmp=$(mk_tmp homedir-agents) || return 1
+  { echo "# Config files in this home folder"; echo; echo "$GEN_MARK"; echo; agents_note; } > "$tmp"
+  write_if_generated "$S/AGENTS.md" "$tmp"
+}
+write_readme_doc() {
+  local tmp cmd st carry priv
+  st=$(tilde "$S"); cmd=$(tilde "$S/_homedir/homedir")
+  store_service "$S"
+  case $SVC in
+    "iCloud Drive") carry="so iCloud Drive carries them to every Mac signed in to the same account"
+                    priv="iCloud Drive is end-to-end encrypted only with Advanced Data Protection on" ;;
+    ?*) carry="so $SVC carries them to every machine that syncs this folder"
+        priv="the folder is as private as the $SVC account that syncs it" ;;
+    *) carry="for a sync service to carry to every machine that syncs this folder"
+       priv="the folder is as private as the service that syncs it" ;;
+  esac
+  tmp=$(mk_tmp homedir-readme) || return 1
+  cat > "$tmp" <<EOF
+# homedir: this home folder's config files, kept in a synced folder
+
+$GEN_MARK
+
+$st holds the configuration files of this home folder,
+$carry. It was set up with the synced-home skill.
+This file is README.homedir.md in that folder (also ~/README.homedir.md when
+linked). Read it before changing dotfiles.
+
+## How it works
+
+manifest.tsv lists what is tracked, one row per item: mode, path under ~,
+and the store path (link, copy) or link text (alias), separated by tabs.
+
+- link: the real file or folder is in this store; ~/<path> is a symlink to it.
+  Live: an edit shows up on every machine.
+- copy: the real file stays in ~; each machine keeps its own snapshot in
+  copies/<machine name>/, refreshed by the sync when the file changes. A
+  machine never changes another one's file or snapshot; a new machine gets
+  its file from the most recent snapshot at restore.
+- alias: ~/<path> is a symlink with the given link text, so one home path is
+  the same file as another (for example ~/CLAUDE.md -> AGENTS.md).
+
+Other parts: copies/ (one folder of snapshots per machine, with its
+Brewfile), backups/ (daily tars of this folder), _homedir/ (the engine, perms.tsv, machines.tsv), homedir.conf
+(settings), guide.html (an illustrated guide; open it in a browser), and
+AGENTS.md (a short note for coding agents; ~/AGENTS.md and ~/CLAUDE.md lead
+to it when installed with agents-doc install).
+
+## Rules
+
+- Write through a symlink, never over it. A program that saves by writing a
+  new file and renaming it over a linked one replaces the link with a plain
+  file. With RELINK=1 in homedir.conf the next sync repairs it.
+- Never edit anything under copies/; edit the original in ~.
+- Never link a whole state folder (~/.ssh, ~/.claude, ~/.codex, ~/.aws,
+  ~/.config/gcloud); track single items inside it.
+- Never put private keys or credential stores here: $priv,
+  and every tar in backups/ holds the same files.
+- No scheduled jobs (launchd, cron): on macOS they are not let into synced
+  folders. The sync runs from the shell startup hook, at most every few
+  hours, in the background; its log is ~/Library/Logs/homedir-sync.log on
+  macOS, ~/.local/state/homedir/sync.log on Linux.
+
+## Commands
+
+    $cmd status           health of every row
+    $cmd add link ~/.config/tool
+    $cmd add copy ~/.tool/settings.json
+    $cmd add alias ~/.other/AGENTS.md ../.claude/CLAUDE.md
+    $cmd remove ~/.config/tool
+    $cmd sync             refresh now (snapshots, permissions, backup, guide)
+    $cmd relink           repair links a program replaced
+    $cmd uninstall        undo it all: real files back in ~, store kept
+
+Recover a file: extract a tar from backups/ somewhere else and copy back what
+you need; never extract over this folder.
+
+New machine: let the sync service download this folder there, then run
+  bash $st/_homedir/homedir restore
+EOF
+  write_if_generated "$S/README.homedir.md" "$tmp"
+}
+
+cmd_init() {
+  [ $# -eq 0 ] || die "usage: homedir init [--store DIR]"
+  local state f made=
+  state=$(icloud_state)
+  if [ "$MODE" = store ]; then :
+  elif [ -n "$STORE_ARG" ]; then abspath "$STORE_ARG"; S=$R
+  else
+    if [ "$state" = none ]; then
+      [ "$OS" = macos ] && die "iCloud Drive is not on for this Mac, so there is no default store; give the synced folder to use with --store DIR (or turn on iCloud Drive in System Settings)"
+      die "there is no default store on Linux; give the synced folder to use with --store DIR"
+    fi
+    S=$(default_store "$state")
+  fi
+  [ "$S" = "$HOME" ] || [ "$S" = / ] && die "the store must be a folder of its own"
+  if [ -d "$S" ] && [ ! -f "$S/manifest.tsv" ] && [ -n "$(ls -A "$S" 2>/dev/null | grep -v '^\.DS_Store$')" ]; then
+    die "$(tilde "$S") exists and is not a homedir store; choose another folder with --store"
+  fi
+  if [ -n "$DRY" ]; then
+    [ -f "$S/manifest.tsv" ] && echo "would refresh the store at $(tilde "$S")" || echo "would create the store at $(tilde "$S")"
+    return 0
+  fi
+  mkdir -p "$S/_homedir" "$S/copies" "$S/backups" || die "cannot create $(tilde "$S")"
+  chmod 700 "$S/backups"
+  if [ "$MODE" = skill ]; then
+    for f in "$SELF" "$CATALOG"; do
+      [ -f "$f" ] && ! cmp -s "$f" "$S/_homedir/${f##*/}" && cp "$f" "$S/_homedir/${f##*/}"
+    done
+    [ "${SELF##*/}" = homedir ] || cp "$SELF" "$S/_homedir/homedir"
+    chmod 755 "$S/_homedir/homedir"
+    shopt -s nullglob
+    for f in "$SELF_DIR"/../assets/*.template.html; do
+      cmp -s "$f" "$S/_homedir/${f##*/}" || cp "$f" "$S/_homedir/${f##*/}"
+    done
+    shopt -u nullglob
+  fi
+  [ -f "$S/manifest.tsv" ] || { MN=0; save_manifest || die "cannot write manifest.tsv"; }
+  if [ ! -f "$S/homedir.conf" ]; then
+    cat > "$S/homedir.conf" <<'EOF'
+# homedir settings: KEY=VALUE, one per line. Read by the engine (not run by a shell).
+# Hours between background syncs started from the shell hook.
+SYNC_INTERVAL_HOURS=6
+# Backups kept: the newest KEEP_LATEST, plus for each age (days) in KEEP_AGES the oldest backup no older than that.
+KEEP_LATEST=7
+KEEP_AGES=14 30 60 90
+# 1 = keep a list of Homebrew packages in copies/<machine name>/Brewfile.
+BREWFILE=1
+# 1 = when a program replaces a linked file with a plain file, the next sync puts the link back.
+RELINK=1
+EOF
+  fi
+  load_conf
+  write_readme_doc || warn "could not write README.homedir.md"
+  write_agents_doc || warn "could not write AGENTS.md"
+  pin_store || warn "could not pin the store in iCloud Drive (Keep Downloaded)"
+  record_machine
+  perms_record >/dev/null 2>&1
+  if tmpl_path guide.template.html >/dev/null; then write_guide "$S/guide.html" || warn "could not write guide.html"; fi
+  echo "$S"
+}
+
+# ------------------------------------------------------------- agents-doc ---
+
+# ~/README.homedir.md and ~/AGENTS.md are links to the store's own files;
+# ~/CLAUDE.md is an alias for AGENTS.md.
+agents_doc_ours() {
+  case $1 in
+    README.homedir.md|AGENTS.md) [ -L "$HOME/$1" ] && [ "$(readlink "$HOME/$1")" = "$S/$1" ] ;;
+    CLAUDE.md) [ -L "$HOME/CLAUDE.md" ] && [ "$(readlink "$HOME/CLAUDE.md")" = AGENTS.md ] ;;
+    *) return 1 ;;
+  esac
+}
+# Delete ~/$1 when it is this store's agents file (see agents_doc_ours).
+agents_doc_unlink() { agents_doc_ours "$1" && rm -f "$HOME/$1"; }
+home_free_or_ours() { agents_doc_ours "$1" || { [ ! -e "$HOME/$1" ] && [ ! -L "$HOME/$1" ]; }; }
+cmd_agents_doc() {
+  local sub=${1:-} f bad= skipped=
+  need_store; load_manifest
+  case $sub in
+    print)
+      echo "## Config files in this home folder"; echo; agents_note ;;
+    status)
+      for f in README.homedir.md AGENTS.md CLAUDE.md; do
+        if agents_doc_ours "$f" && man_find "$f"; then echo "~/$f: installed"
+        elif [ -e "$HOME/$f" ] || [ -L "$HOME/$f" ]; then echo "~/$f: exists and is not ours"
+        else echo "~/$f: not installed"; fi
+      done ;;
+    install)
+      [ -f "$S/README.homedir.md" ] && [ -f "$S/AGENTS.md" ] || die "the store has no README.homedir.md or AGENTS.md; run init first"
+      home_free_or_ours README.homedir.md || skipped=" ~/README.homedir.md"
+      for f in AGENTS.md CLAUDE.md; do home_free_or_ours "$f" || bad="$bad ~/$f"; done
+      if [ -n "$DRY" ]; then
+        [ -z "$skipped" ] && echo "would link ~/README.homedir.md to the store's README.homedir.md"
+        [ -z "$bad" ] && echo "would link ~/AGENTS.md to the store's AGENTS.md and make ~/CLAUDE.md a second name for it"
+        [ -z "$skipped$bad" ] || echo "would leave alone (not ours):$skipped$bad"
+        return 0
+      fi
+      if [ -z "$skipped" ]; then
+        agents_doc_ours README.homedir.md || ln -s "$S/README.homedir.md" "$HOME/README.homedir.md" || die "could not create ~/README.homedir.md"
+        man_find README.homedir.md || man_add link README.homedir.md README.homedir.md || die "could not update manifest.tsv"
+        echo "installed ~/README.homedir.md (link to the store's README.homedir.md)"
+      fi
+      # The note names the README where this Mac can read it.
+      write_agents_doc || warn "could not update the store's AGENTS.md"
+      if [ -z "$bad" ]; then
+        agents_doc_ours AGENTS.md || ln -s "$S/AGENTS.md" "$HOME/AGENTS.md" || die "could not create ~/AGENTS.md"
+        man_find AGENTS.md || man_add link AGENTS.md AGENTS.md || die "could not update manifest.tsv"
+        agents_doc_ours CLAUDE.md || ln -s AGENTS.md "$HOME/CLAUDE.md" || die "could not create ~/CLAUDE.md"
+        man_find CLAUDE.md || man_add alias CLAUDE.md AGENTS.md || die "could not update manifest.tsv"
+        echo "installed ~/AGENTS.md (link to the store's AGENTS.md) and ~/CLAUDE.md -> AGENTS.md"
+      fi
+      if [ -n "$skipped$bad" ]; then
+        die "already exists and is not ours:$skipped$bad; left alone.$([ -n "$bad" ] && echo " Add the note printed by 'agents-doc print' to it by hand instead.")"
+      fi ;;
+    remove)
+      for f in CLAUDE.md AGENTS.md README.homedir.md; do
+        if man_find "$f"; then
+          if [ -n "$DRY" ]; then echo "would remove ~/$f"; continue; fi
+          agents_doc_unlink "$f"
+          man_find "$f" && man_del $MI
+          echo "removed ~/$f"
+        fi
+      done ;;
+    *) die "usage: homedir agents-doc install | remove | status | print" ;;
+  esac
+}
+
+# ---------------------------------------------------------------- restore ---
+
+cmd_restore() {
+  local T= trial= hook=1 rc=0 i h st n_link=0 n_copy=0 n_aside=0 n_alias=0 pass
+  while [ $# -gt 0 ]; do
+    case $1 in --no-hook) hook= ;; -*) die "usage: homedir restore [--no-hook] [target-dir]" ;; *) [ -z "$T" ] || die "usage: homedir restore [--no-hook] [target-dir]"; T=$1 ;; esac
+    shift
+  done
+  need_store; load_manifest
+  if [ -n "$T" ]; then
+    abspath "$T"; T=$R
+    if ! [ "$T" -ef "$HOME" ]; then trial=1; fi
+  else
+    T=$HOME
+  fi
+  if [ -n "$trial" ] && [ -z "$DRY" ]; then mkdir -p "$T" || die "cannot use the target $T"; fi
+  local pt ps
+  ps=$(cd -P "$S" && pwd)
+  pt=$( (cd -P "$T" 2>/dev/null && pwd) || echo "$T")
+  case $pt/ in "$ps"/*) die "the target must not be inside the store" ;; esac
+  echo "Restoring from $(tilde "$S") into $(tilde "$T")"
+  [ -n "$DRY" ] || pin_store
+  perms_apply
+  # Pass 1: link and copy rows. Pass 2: aliases (their targets exist by then).
+  for pass in 1 2; do
+    i=0
+    while [ $i -lt $MN ]; do
+      h="$T/${MS[i]}" st="$S/${MD[i]}"
+      case ${MM[i]}:$pass in
+        link:1)
+          if [ ! -e "$st" ] && [ ! -L "$st" ]; then echo "missing in the store: ${MD[i]} (has the sync service finished downloading it?)"; rc=1
+          elif [ -L "$h" ] && { [ "$h" -ef "$st" ] || [ "$(readlink "$h")" = "$st" ]; }; then :
+          elif [ -n "$DRY" ]; then
+            { [ -e "$h" ] || [ -L "$h" ]; } && echo "would set aside $(tilde "$h")"
+            echo "would link $(tilde "$h")"
+          else
+            if [ -e "$h" ] || [ -L "$h" ]; then aside_name "$h"; mv "$h" "$R" && echo "set aside $(tilde "$h") as ${R##*/}" && n_aside=$((n_aside + 1)); fi
+            mkdir -p "${h%/*}" && ln -s "$st" "$h" && echo "linked $(tilde "$h")" && n_link=$((n_link + 1)) || { echo "could not link $(tilde "$h")"; rc=1; }
+          fi ;;
+        copy:1)
+          if [ -e "$h" ] || [ -L "$h" ]; then :
+          elif ! snap_find "${MD[i]}"; then echo "no snapshot in the store for ~/${MS[i]}"
+          elif [ -n "$DRY" ]; then echo "would copy $(tilde "$h") from $SNAPSRC"
+          else mkdir -p "${h%/*}" && cp -p "$SNAP" "$h" && echo "copied $(tilde "$h") from $SNAPSRC" && n_copy=$((n_copy + 1)) || { echo "could not copy $(tilde "$h")"; rc=1; }
+          fi ;;
+        alias:2)
+          if [ -L "$h" ] && [ "$(readlink "$h")" = "${MD[i]}" ]; then :
+          elif [ -n "$DRY" ]; then
+            { [ -e "$h" ] || [ -L "$h" ]; } && echo "would set aside $(tilde "$h")"
+            echo "would alias $(tilde "$h") -> ${MD[i]}"
+          else
+            if [ -e "$h" ] || [ -L "$h" ]; then aside_name "$h"; mv "$h" "$R" && echo "set aside $(tilde "$h") as ${R##*/}" && n_aside=$((n_aside + 1)); fi
+            if mkdir -p "${h%/*}" && ln -s "${MD[i]}" "$h"; then
+              echo "aliased $(tilde "$h") -> ${MD[i]}"; n_alias=$((n_alias + 1))
+              [ -e "$h" ] || echo "warning: $(tilde "$h") -> ${MD[i]} does not lead anywhere yet"
+            else echo "could not alias $(tilde "$h")"; fi
+          fi ;;
+      esac
+      i=$((i + 1))
+    done
+  done
+  if [ -z "$trial" ] && [ -z "$DRY" ]; then record_machine; fi
+  if [ $((n_link + n_copy + n_alias + n_aside + PERMS_CHANGED)) = 0 ] && [ -z "$DRY" ]; then
+    echo "Nothing to do: everything is already in place."
+  elif [ -z "$DRY" ]; then
+    echo "Done: $n_link linked, $n_copy copied, $n_alias aliased, $n_aside set aside, $PERMS_CHANGED permissions reset."
+  fi
+  if [ -z "$trial" ] && [ -n "$hook" ]; then hook_install "$(login_shell)"; fi
+  [ -n "$trial" ] && echo "Trial run: the hook was not installed. The links point at the real store; do not edit through them."
+  if snap_find copies/Brewfile; then echo "Install your Homebrew packages with ($SNAPSRC): brew bundle --file=\"$SNAP\""; fi
+  return $rc
+}
+
+# ------------------------------------------------------------- uninstall ----
+
+# Modes recorded in perms.tsv for store path $1 (and what is under it), put
+# onto the copy at $2: the sync service may have dropped them in the store.
+perms_onto() {
+  local dst=$1 to=$2 f="$S/_homedir/perms.tsv" m p t
+  [ -f "$f" ] || return 0
+  while IFS="$TAB" read -r m p || [ -n "$m" ]; do
+    case $m in ''|'#'*) continue ;; esac
+    case $p in "$dst") t=$to ;; "$dst"/*) t=$to/${p#"$dst"/} ;; *) continue ;; esac
+    [ -e "$t" ] && [ ! -L "$t" ] && [ "$(file_mode "$t")" != "$m" ] && chmod "$m" "$t" 2>/dev/null
+  done < "$f"
+  return 0
+}
+# Put the linked item ~/$1 (store path $2) back as a real file or folder:
+# copy it out of the store next to the link, check the copy is identical,
+# then swap it in. The home path is missing for an instant at most (a folder
+# needs the link deleted first). On any failure the link stays. Returns 1 then.
+unlink_one() {
+  local rel=$1 dst=$2 h="$HOME/$1" st="$S/$2" text tmp kind=file
+  [ -d "$st" ] && [ ! -L "$st" ] && kind=folder
+  if [ -n "$DRY" ]; then echo "would put back ~/$rel: copy the $kind out of the store, check the copy, swap it in for the link"; return 0; fi
+  text=$(readlink "$h")
+  tmp="${h%/*}/.homedir-undo.$$.${h##*/}"
+  if ! cp -RPp "$st" "$tmp" 2>/dev/null; then
+    rm -rf "${tmp:?}"; echo "FAILED ~/$rel: could not copy $(tilde "$st") out of the store; left linked"; return 1
+  fi
+  if ! same_content "$st" "$tmp"; then
+    rm -rf "${tmp:?}"; echo "FAILED ~/$rel: the copy is not identical to the store's; left linked"; return 1
+  fi
+  perms_onto "$dst" "$tmp"
+  if [ "$kind" = folder ]; then
+    rm -f "$h" && mv "$tmp" "$h"
+  else
+    mv -f "$tmp" "$h"
+  fi
+  if [ -L "$h" ] || { [ ! -e "$h" ] && [ ! -L "$h" ]; }; then
+    [ -e "$h" ] || [ -L "$h" ] || ln -s "$text" "$h"
+    rm -rf "${tmp:?}"
+    echo "FAILED ~/$rel: could not swap the copy in; left linked"; return 1
+  fi
+  echo "put back ~/$rel (a real $kind again; the store keeps its own copy)"
+}
+cmd_uninstall() {
+  [ $# -eq 0 ] || die "usage: homedir uninstall [-n]"
+  need_store; load_manifest
+  local i h st dst text n_back=0 n_fail=0 n_left=0 n_copy=0 n_note=0 own f agents_gone=
+  if [ -n "$DRY" ]; then echo "Plan for undoing $(tilde "$S") on this machine (dry run: nothing changes)"
+  else echo "Undoing $(tilde "$S") on this machine"; fi
+  # Links first: the real items come back into the home folder.
+  i=0
+  while [ $i -lt $MN ]; do
+    if [ "${MM[i]}" = link ]; then
+      h="$HOME/${MS[i]}" dst=${MD[i]} st="$S/${MD[i]}" own=
+      case " $RESERVED " in *" ${dst%%/*} "*) own=1 ;; esac
+      if [ -L "$h" ] && { [ "$h" -ef "$st" ] || [ "$(readlink "$h")" = "$st" ]; }; then
+        if [ -n "$own" ]; then
+          # The store's own files (README.homedir.md, the AGENTS.md note): only the link goes.
+          if [ -n "$DRY" ]; then echo "would remove ~/${MS[i]} (a link to the store's own $dst)"
+          else rm -f "$h" && echo "removed ~/${MS[i]} (a link to the store's own $dst)"; fi
+          n_note=$((n_note + 1))
+          [ "${MS[i]}" = AGENTS.md ] && agents_gone=1
+        elif [ ! -e "$st" ] && [ ! -L "$st" ]; then
+          echo "FAILED ~/${MS[i]}: $(tilde "$st") is missing from the store; left linked"; n_fail=$((n_fail + 1))
+        elif unlink_one "${MS[i]}" "$dst"; then n_back=$((n_back + 1))
+        else n_fail=$((n_fail + 1)); fi
+      elif [ -L "$h" ]; then
+        echo "left alone ~/${MS[i]}: a symlink to $(readlink "$h"), not into this store"; n_left=$((n_left + 1))
+      elif [ -e "$h" ]; then
+        echo "left alone ~/${MS[i]}: already a real $([ -d "$h" ] && echo folder || echo file), not a link (the store keeps its own copy)"; n_left=$((n_left + 1))
+      else
+        echo "left alone ~/${MS[i]}: not in the home folder (the store still has $dst)"; n_left=$((n_left + 1))
+      fi
+    fi
+    i=$((i + 1))
+  done
+  # Aliases: a second name stays while it still leads somewhere.
+  i=0
+  while [ $i -lt $MN ]; do
+    if [ "${MM[i]}" = alias ]; then
+      h="$HOME/${MS[i]}" text=${MD[i]}
+      if [ "${MS[i]}" = CLAUDE.md ] && [ "$text" = AGENTS.md ] && [ -n "$agents_gone" ] && agents_doc_ours CLAUDE.md; then
+        if [ -n "$DRY" ]; then echo "would remove ~/CLAUDE.md (the second name of the agents note)"
+        else rm -f "$h" && echo "removed ~/CLAUDE.md (the second name of the agents note)"; fi
+        n_note=$((n_note + 1))
+      elif [ -L "$h" ] && [ "$(readlink "$h")" = "$text" ]; then
+        if [ -e "$h" ]; then echo "$([ -n "$DRY" ] && echo 'would keep' || echo kept) the alias ~/${MS[i]} -> $text (it still leads to a real item)"
+        else echo "left alone the alias ~/${MS[i]} -> $text: it leads nowhere now; delete it if you no longer need it"; fi
+      elif [ -e "$h" ] || [ -L "$h" ]; then
+        echo "left alone ~/${MS[i]}: no longer the alias to $text"
+      fi
+    elif [ "${MM[i]}" = copy ]; then
+      n_copy=$((n_copy + 1))
+    fi
+    i=$((i + 1))
+  done
+  [ $n_copy -gt 0 ] && echo "$n_copy copied $(plural $n_copy 'file stays' 'files stay') in the home folder as $(plural $n_copy it they) $(plural $n_copy is are) (snapshots stay in the store)"
+  # The startup hook, only where it runs this store's engine.
+  hook_remove ours || echo "no startup hook of this store to remove"
+  # A note pasted into the person's own instruction file is theirs to edit.
+  for f in AGENTS.md CLAUDE.md .claude/CLAUDE.md .codex/AGENTS.md .gemini/GEMINI.md; do
+    [ -f "$HOME/$f" ] || continue
+    agents_doc_ours "$f" && continue
+    man_find "$f" && [ "${MM[MI]}" = alias ] && continue   # the same file under a second name
+    grep -qF 'README.homedir.md' "$HOME/$f" 2>/dev/null && \
+      echo "note: ~/$f mentions README.homedir.md (a note about this setup pasted in by hand); edit it yourself"
+  done
+  echo
+  if [ -n "$DRY" ]; then
+    echo "Nothing was changed.$([ $n_fail = 0 ] || echo " $n_fail $(plural $n_fail item items) could not be restored as things are.") The store would stay whole at $(tilde "$S")."
+  else
+    echo "Done: $n_back put back, $n_left left alone, $n_fail failed, $n_note agents-note $(plural $n_note link links) removed."
+    echo "The store at $(tilde "$S") is left whole, a complete copy of every item (other machines may still use it)."
+    echo "Once nothing uses it, you can delete it or rename it."
+  fi
+  [ $n_fail = 0 ]
+}
+plural() { if [ "$1" = 1 ]; then echo "$2"; else echo "$3"; fi; }
+
+# ---------------------------------------------------------------- status ----
+
+row_health() { # index -> HL (health), HD (detail)
+  local i=$1 h="$HOME/${MS[i]}" st="$S/$(row_store $1)" t j
+  HL=ok HD=
+  case ${MM[i]} in
+    link)
+      if [ -L "$h" ]; then
+        if [ "$h" -ef "$st" ]; then :
+        elif [ ! -e "$st" ]; then HL=missing HD="not in the store (has the sync service finished downloading it?)"
+        else HL=wrong-target HD="points to $(readlink "$h")"; fi
+      elif [ -e "$h" ]; then HL=not-a-symlink HD="a program replaced the link with a plain file; sync relinks it when RELINK=1"
+      else HL=missing HD="not in your home folder; run restore"; fi ;;
+    copy)
+      if [ -L "$h" ]; then
+        HL=pointless HD="~/${MS[i]} is a symlink to $(readlink "$h"); the copy only duplicates it"
+        j=0
+        while [ $j -lt $MN ]; do
+          if [ "${MM[j]}" = alias ] && [ "${MS[j]}" = "${MS[i]}" ]; then HD="~/${MS[i]} is an alias; remove its copy row"; fi
+          j=$((j + 1))
+        done
+      elif [ ! -e "$h" ]; then HL=missing HD="not in your home folder"
+      elif [ ! -f "$st" ]; then HL=missing HD="no snapshot of this machine yet; run sync"
+      elif ! cmp -s "$h" "$st"; then HL=stale HD="the snapshot is older than the file; the next sync refreshes it"; fi ;;
+    alias)
+      if [ -L "$h" ]; then
+        t=$(readlink "$h")
+        if [ "$t" != "${MD[i]}" ]; then HL=wrong-target HD="points to $t, not ${MD[i]}"
+        elif [ ! -e "$h" ]; then HL=unresolved HD="${MD[i]} does not lead anywhere"; fi
+      elif [ -e "$h" ]; then HL=wrong-target HD="a plain file, not a symlink to ${MD[i]}"
+      else HL=missing HD="not in your home folder; run restore"; fi ;;
+  esac
+}
+cmd_status() {
+  local json= i last= lb= nb=0 shf sh state o bad=0 nl=0 nc=0 na=0
+  [ "${1:-}" = --json ] && json=1
+  need_store; load_manifest
+  state=$(icloud_state); sh=$(login_shell); shf=$(hook_installed_file) || shf=
+  [ -f "$STATE_DIR/last-sync" ] && last=$(cat "$STATE_DIR/last-sync")
+  lb=$(backup_list | tail -n 1); nb=$(backup_list | grep -c .)
+  if [ -n "$json" ]; then
+    js "$(tilde "$S")"; o='{"schema":1,"store":'$JS
+    js "$state"; o=$o',"icloud":'$JS
+    js "$sh"; o=$o',"hook":{"shell":'$JS
+    js "$([ -n "$shf" ] && tilde "$shf")"; o=$o',"file":'$JS
+    o=$o',"installed":'$([ -n "$shf" ] && echo true || echo false)'}'
+    js "$last"; o=$o',"last_sync":'$JS
+    js "$lb"; o=$o',"last_backup":'$JS',"backups":'$nb',"count":'$MN',"rows":['
+    i=0
+    while [ $i -lt $MN ]; do
+      row_health $i
+      [ $i -gt 0 ] && o=$o,
+      js "${MM[i]}"; o=$o'{"mode":'$JS; js "${MS[i]}"; o=$o',"home":'$JS
+      js "$(row_store $i)"; o=$o',"'$([ "${MM[i]}" = alias ] && echo target || echo store)'":'$JS
+      js "$HL"; o=$o',"health":'$JS; js "$HD"; o=$o',"detail":'$JS'}'
+      i=$((i + 1))
+    done
+    printf '%s]}\n' "$o"
+    return 0
+  fi
+  i=0
+  while [ $i -lt $MN ]; do
+    case ${MM[i]} in link) nl=$((nl + 1)) ;; copy) nc=$((nc + 1)) ;; alias) na=$((na + 1)) ;; esac
+    i=$((i + 1))
+  done
+  echo "Store:       $(tilde "$S") ($(store_words "$S"))"
+  if [ -n "$shf" ]; then echo "Hook:        installed in $(tilde "$shf") (login shell: $sh)"
+  else echo "Hook:        not installed (login shell: $sh); run: hook install"; fi
+  echo "Last sync:   ${last:-never on this machine}"
+  echo "Last backup: ${lb:-none} ($nb kept)"
+  echo "Items:       $MN ($nl links, $nc copies, $na aliases)"
+  echo "About:       $(readme_path) (what this store is and how it works)"
+  i=0
+  while [ $i -lt $MN ]; do
+    row_health $i
+    [ "$HL" = ok ] || bad=$((bad + 1))
+    printf '  %-13s %-5s ~/%s%s\n' "$HL" "${MM[i]}" "${MS[i]}" "${HD:+  ($HD)}"
+    i=$((i + 1))
+  done
+  [ $bad = 0 ] && echo "All items are healthy." || echo "$bad item(s) need attention."
+  return 0
+}
+
+# ---------------------------------------------------------------- config ----
+
+cmd_config() {
+  need_store
+  local k=${1:-} v=${2:-} tmp
+  if [ -z "$k" ]; then
+    echo "SYNC_INTERVAL_HOURS=$SYNC_INTERVAL_HOURS"; echo "KEEP_LATEST=$KEEP_LATEST"
+    echo "KEEP_AGES=$KEEP_AGES"; echo "BREWFILE=$BREWFILE"; echo "RELINK=$RELINK"; return 0
+  fi
+  case $k in
+    SYNC_INTERVAL_HOURS|KEEP_LATEST) case $v in ''|*[!0-9]*) die "$k must be a whole number" ;; esac ;;
+    KEEP_AGES) case $v in ''|*[!0-9\ ]*) die "KEEP_AGES must be numbers separated by spaces" ;; esac ;;
+    BREWFILE|RELINK) case $v in 0|1) ;; *) die "$k must be 0 or 1" ;; esac ;;
+    *) die "unknown setting $k (SYNC_INTERVAL_HOURS, KEEP_LATEST, KEEP_AGES, BREWFILE, RELINK)" ;;
+  esac
+  [ $# -le 2 ] || die "usage: homedir config [KEY [VALUE]] (quote KEEP_AGES)"
+  if [ -z "$v" ]; then eval "echo \"$k=\$$k\""; return 0; fi
+  [ -n "$DRY" ] && { echo "would set $k=$v"; return 0; }
+  tmp=$(mk_tmp homedir-conf) || exit 1
+  HD_K="$k" HD_V="$v" awk 'BEGIN { k = ENVIRON["HD_K"]; v = ENVIRON["HD_V"] }
+    index($0, k "=") == 1 { if (!done) print k "=" v; done = 1; next } { print }
+    END { if (!done) print k "=" v }' "$S/homedir.conf" > "$tmp" && chmod 644 "$tmp" && mv -f "$tmp" "$S/homedir.conf" || die "could not write homedir.conf"
+  echo "$k=$v"
+}
+
+# ------------------------------------------------------------------ usage ---
+
+usage() {
+  cat <<'EOF'
+homedir: keep your config files in one synced folder (the store)
+
+Before a store exists (run from the skill):
+  scan [--previous MANIFEST] [--json | --html OUT]
+                               list config in your home folder worth syncing;
+                               --previous: start from an earlier setup's choices
+  init                         create the store and copy the engine into it
+                               (--store DIR is required on Linux)
+
+In the store (bash <store>/_homedir/homedir <command>):
+  add link PATH [STORE-PATH]   move PATH into the store, leave a symlink (live)
+  add copy PATH [STORE-PATH]   keep snapshots of a file a program rewrites
+  add alias PATH LINK-TEXT     make PATH a symlink with that text (second name)
+  remove PATH                  stop tracking (a linked item is moved back)
+  sync                         relink, refresh snapshots, permissions, backup,
+                               guide; logs with timestamps
+  relink [PATH]                put back links a program replaced with a file
+  backup [--prune-only]        daily tar of the store, with retention
+  auto                         what the shell hook runs: start sync in the
+                               background when the last one is old enough
+  hook install [--shell bash|zsh|fish] | hook remove | hook status
+  agents-doc install | remove | status | print
+                               link ~/README.homedir.md, and a short note for coding agents
+                               as ~/AGENTS.md and ~/CLAUDE.md (print: the note)
+  restore [--no-hook] [DIR]    rebuild links, copies and aliases on a new machine
+                               (DIR stands in for ~ in a trial run)
+  uninstall                    undo it all on this machine: every linked item
+                               back in ~ as a real file, hook and agents note
+                               removed; the store is left whole
+  status [--json]              health of every tracked item
+  guide [OUT]                  write the guide page (default <store>/guide.html)
+  config [KEY [VALUE]]         show or change a setting in homedir.conf
+  help                         this text
+
+Options: --store DIR (which store; only for the skill's copy of the engine,
+which can also uninstall a hand-built store that has only manifest.tsv),
+-n / --dry-run (show what would change, change nothing).
+PATH is relative to your home folder: .zshrc, ~/.zshrc or a full path.
+EOF
+}
+
+# ------------------------------------------------------------------- main ---
+
+STORE_ARG=
+_args=()
+while [ $# -gt 0 ]; do
+  case $1 in
+    -n|--dry-run) DRY=1 ;;
+    --store) [ $# -ge 2 ] || die "--store needs a folder"; STORE_ARG=$2; shift ;;
+    --store=*) STORE_ARG=${1#--store=} ;;
+    --) shift; while [ $# -gt 0 ]; do _args[${#_args[@]}]=$1; shift; done; break ;;
+    *) _args[${#_args[@]}]=$1 ;;
+  esac
+  shift
+done
+set -- ${_args[@]+"${_args[@]}"}
+_cmd=${1:-}
+[ $# -gt 0 ] && shift
+case $_cmd in
+  scan) cmd_scan "$@" ;;
+  init) cmd_init "$@" ;;
+  add) cmd_add "$@" ;;
+  remove|rm) cmd_remove "$@" ;;
+  sync) cmd_sync "$@" ;;
+  relink) cmd_relink "$@" ;;
+  backup) cmd_backup "$@" ;;
+  auto) cmd_auto ;;
+  hook) cmd_hook "$@" ;;
+  agents-doc) cmd_agents_doc "$@" ;;
+  restore) cmd_restore "$@" ;;
+  uninstall) cmd_uninstall "$@" ;;
+  status) cmd_status "$@" ;;
+  guide) cmd_guide "$@" ;;
+  config) cmd_config "$@" ;;
+  help|-h|--help) usage ;;
+  '') usage >&2; exit 1 ;;
+  *) echo "homedir: unknown command: $_cmd (see: homedir help)" >&2; exit 1 ;;
+esac

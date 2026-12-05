@@ -1,0 +1,264 @@
+# homedir catalog: known config in the home folder and how to treat it.
+# Columns (tab-separated): pattern	treatment	group	display name	reason	secret	warning
+# pattern: path under ~, shell glob allowed (* also matches /). The FIRST matching row wins, so specific rows come first.
+# treatment: link (edited by hand; live via symlink) 	 copy (rewritten by its program; snapshot) 	 never (must not go into the store) 	 never-whole (a state folder: never the whole folder, single items inside are fine) 	 skip (not worth syncing)
+# secret: 1 when it may hold keys or tokens. warning: shown as a caution, "-" for none.
+#
+# ---- Shell
+.zshrc	link	Shell	zsh startup file	Edited by hand.	0	-
+.zprofile	link	Shell	zsh login file	Edited by hand.	0	-
+.zshenv	link	Shell	zsh environment file	Edited by hand.	0	-
+.zlogin	link	Shell	zsh login file	Edited by hand.	0	-
+.zlogout	link	Shell	zsh logout file	Edited by hand.	0	-
+.zsh_aliases	link	Shell	zsh aliases	Edited by hand.	0	-
+.zsh_history	skip	Shell	zsh history	Changes with every command; two Macs writing it at once would damage it.	0	-
+.zsh_sessions	skip	Shell	Terminal session history	Per-window state kept by Terminal; changes all the time.	0	-
+.zcompdump*	never	Shell	zsh completion cache	A cache zsh rebuilds by itself.	0	-
+.bashrc	link	Shell	bash startup file	Edited by hand.	0	-
+.bash_profile	link	Shell	bash login file	Edited by hand.	0	-
+.bash_login	link	Shell	bash login file	Edited by hand.	0	-
+.bash_aliases	link	Shell	bash aliases	Edited by hand.	0	-
+.bash_history	skip	Shell	bash history	Changes with every command; two Macs writing it at once would damage it.	0	-
+.bash_sessions	skip	Shell	Terminal session history	Per-window state kept by Terminal; changes all the time.	0	-
+.profile	link	Shell	shell login file	Edited by hand.	0	-
+.inputrc	link	Shell	readline settings	Edited by hand.	0	-
+.hushlogin	link	Shell	quiet login marker	An empty file that hides the "last login" line.	0	-
+.config/fish/fish_variables	copy	Shell	fish universal variables	fish rewrites this file whenever a universal variable changes.	0	-
+.config/fish	link	Shell	fish settings	Edited by hand; fish rewrites only fish_variables inside it, which is fine in a linked folder.	0	-
+.local/share/fish	never-whole	Shell	fish data	Command history and completions fish generates.	0	-
+.local/share/fish/fish_history	skip	Shell	fish history	Changes with every command; two Macs writing it at once would damage it.	0	-
+.oh-my-zsh/custom	link	Shell	oh-my-zsh custom folder	Your own themes and plugins. Reinstall oh-my-zsh itself on a new Mac.	0	-
+.oh-my-zsh	never-whole	Shell	oh-my-zsh	Installed by oh-my-zsh, which updates itself; keep only your custom folder.	0	-
+.config/starship.toml	link	Shell	Starship prompt	Edited by hand.	0	-
+.p10k.zsh	link	Shell	Powerlevel10k prompt	Written once by the p10k wizard, then edited by hand.	0	-
+.config/atuin	link	Shell	Atuin settings	Edited by hand.	0	-
+.local/share/atuin	never	Shell	Atuin history and key	Holds your history database and its encryption key; Atuin has its own sync.	1	-
+.config/direnv	link	Shell	direnv settings	Edited by hand.	0	-
+.direnvrc	link	Shell	direnv settings	Edited by hand.	0	-
+.hammerspoon	link	Shell	Hammerspoon scripts	Edited by hand.	0	-
+.python_history	skip	Other	Python history	Changes all the time.	0	-
+.node_repl_history	skip	Other	Node history	Changes all the time.	0	-
+.lesshst	skip	Other	less history	Changes all the time.	0	-
+.viminfo	skip	Editors	Vim history	Vim rewrites it on every exit.	0	-
+.psql_history	skip	Other	psql history	Changes all the time.	0	-
+.sqlite_history	skip	Other	SQLite history	Changes all the time.	0	-
+.mysql_history	skip	Other	MySQL history	Changes all the time.	0	-
+.wget-hsts	skip	Other	wget security list	Written by wget itself.	0	-
+# ---- Git
+.gitconfig	copy	Git	Git settings	git config --global and tools like gh rewrite this file.	0	-
+.config/git	link	Git	Git settings folder	Edited by hand.	0	-
+.gitignore_global	link	Git	global gitignore	Edited by hand.	0	-
+.gitignore	link	Git	global gitignore	Edited by hand.	0	-
+.gitmessage	link	Git	commit message template	Edited by hand.	0	-
+.git-credentials	never	Git	Git saved passwords	Holds passwords in plain text.	1	-
+.config/gh/config.yml	copy	Git	GitHub CLI settings	gh rewrites this file when you change a setting.	0	-
+.config/gh/hosts.yml	never	Git	GitHub CLI login	Holds your GitHub login token.	1	-
+.config/gh	never-whole	Git	GitHub CLI folder	Holds your GitHub login next to the settings.	0	-
+.config/lazygit	link	Git	lazygit settings	Edited by hand.	0	-
+.config/jj	link	Git	Jujutsu settings	Edited by hand.	0	-
+# ---- Editors
+.vimrc	link	Editors	Vim settings	Edited by hand.	0	-
+.gvimrc	link	Editors	Vim GUI settings	Edited by hand.	0	-
+.ideavimrc	link	Editors	IdeaVim settings	Edited by hand.	0	-
+.vim	link	Editors	Vim folder	Edited by hand.	0	Plugins installed into it sync too.
+.config/nvim	link	Editors	Neovim settings	Edited by hand.	0	-
+.local/share/nvim	never	Editors	Neovim plugins and data	Installed plugins and state; Neovim downloads them again.	0	-
+.local/state/nvim	never	Editors	Neovim state	Undo files, logs and sessions.	0	-
+.emacs	link	Editors	Emacs settings	Edited by hand.	0	-
+.emacs.d/init.el	link	Editors	Emacs init file	Edited by hand.	0	-
+.emacs.d	never-whole	Editors	Emacs folder	Mostly installed packages and caches; track init.el instead.	0	-
+.config/emacs/init.el	link	Editors	Emacs init file	Edited by hand.	0	-
+.config/emacs	never-whole	Editors	Emacs folder	Mostly installed packages and caches; track init.el instead.	0	-
+.doom.d	link	Editors	Doom Emacs settings	Edited by hand.	0	-
+.config/doom	link	Editors	Doom Emacs settings	Edited by hand.	0	-
+.config/helix	link	Editors	Helix settings	Edited by hand.	0	-
+.config/zed/settings.json	copy	Editors	Zed settings	Zed rewrites this file when you change a setting in the app.	0	-
+.config/zed/keymap.json	copy	Editors	Zed key bindings	Zed rewrites this file when you change a binding in the app.	0	-
+.config/zed	never-whole	Editors	Zed folder	Also holds Zed's own state; track its settings files instead.	0	-
+.editorconfig	link	Editors	EditorConfig	Edited by hand.	0	-
+Library/Application Support/Code/User/settings.json	copy	Editors	VS Code settings	VS Code rewrites this file when you change a setting in its window.	0	VS Code has its own Settings Sync; use one or the other, not both.
+Library/Application Support/Code/User/keybindings.json	copy	Editors	VS Code key bindings	VS Code rewrites this file when you change a binding in its window.	0	VS Code has its own Settings Sync; use one or the other, not both.
+Library/Application Support/Code/User/snippets	link	Editors	VS Code snippets	Edited by hand.	0	-
+Library/Application Support/Code	never-whole	Editors	VS Code data	Caches and extension state; only the settings in User/ are worth keeping.	0	-
+Library/Application Support/Cursor/User/settings.json	copy	Editors	Cursor settings	Cursor rewrites this file when you change a setting in its window.	0	-
+Library/Application Support/Cursor/User/keybindings.json	copy	Editors	Cursor key bindings	Cursor rewrites this file when you change a binding in its window.	0	-
+Library/Application Support/Cursor/User/snippets	link	Editors	Cursor snippets	Edited by hand.	0	-
+Library/Application Support/Cursor	never-whole	Editors	Cursor data	Caches and extension state; only the settings in User/ are worth keeping.	0	-
+Library/Application Support/Sublime Text/Packages/User	link	Editors	Sublime Text settings	Sublime Text recommends syncing this folder.	0	-
+Library/Application Support/Sublime Text	never-whole	Editors	Sublime Text data	Caches and installed packages; only Packages/User is worth keeping.	0	-
+.vscode	never-whole	Editors	VS Code extensions	Installed extensions; VS Code downloads them again.	0	-
+.cursor/mcp.json	copy	AI agents	Cursor MCP servers	Cursor rewrites this file when you add a server in the app.	1	Often holds API keys.
+.cursor/rules	link	AI agents	Cursor rules	Edited by hand.	0	-
+.cursor/cli-config.json	copy	AI agents	Cursor CLI settings	The Cursor CLI rewrites this file.	0	-
+.cursor	never-whole	AI agents	Cursor folder	Installed extensions and state; track single items inside.	0	-
+# ---- Terminal
+.tmux.conf	link	Terminal	tmux settings	Edited by hand.	0	-
+.tmux.conf.local	link	Terminal	tmux local settings	Edited by hand.	0	-
+.tmux/.tmux.conf.local	link	Terminal	tmux local settings	Edited by hand.	0	-
+.tmux/plugins	never	Terminal	tmux plugins	Installed plugins; the plugin manager installs them again.	0	-
+.tmux	never-whole	Terminal	tmux folder	Usually a downloaded setup or plugins; track your own files inside.	0	-
+.config/tmux/plugins	never	Terminal	tmux plugins	Installed plugins; the plugin manager installs them again.	0	-
+.config/tmux	link	Terminal	tmux settings	Edited by hand.	0	Plugins installed into it sync too.
+.config/zellij	link	Terminal	Zellij settings	Edited by hand.	0	-
+.config/ghostty	link	Terminal	Ghostty settings	Edited by hand.	0	-
+Library/Application Support/com.mitchellh.ghostty/config	link	Terminal	Ghostty settings	Edited by hand.	0	-
+.config/kitty	link	Terminal	kitty settings	Edited by hand.	0	-
+.config/alacritty	link	Terminal	Alacritty settings	Edited by hand.	0	-
+.alacritty.toml	link	Terminal	Alacritty settings	Edited by hand.	0	-
+.alacritty.yml	link	Terminal	Alacritty settings	Edited by hand.	0	-
+.wezterm.lua	link	Terminal	WezTerm settings	Edited by hand.	0	-
+.config/wezterm	link	Terminal	WezTerm settings	Edited by hand.	0	-
+.config/htop/htoprc	copy	Terminal	htop settings	htop rewrites this file every time it quits.	0	-
+.config/btop	link	Terminal	btop settings	Edited by hand.	0	-
+.config/karabiner/automatic_backups	never	Terminal	Karabiner backups	Backups Karabiner makes by itself.	0	-
+.config/karabiner	link	Terminal	Karabiner-Elements settings	Karabiner's own docs say to link the folder, not the file.	0	-
+.config/aerospace	link	Terminal	AeroSpace settings	Edited by hand.	0	-
+.aerospace.toml	link	Terminal	AeroSpace settings	Edited by hand.	0	-
+.config/yabai	link	Terminal	yabai settings	Edited by hand.	0	-
+.config/skhd	link	Terminal	skhd settings	Edited by hand.	0	-
+.config/sketchybar	link	Terminal	SketchyBar settings	Edited by hand.	0	-
+.screenrc	link	Terminal	screen settings	Edited by hand.	0	-
+Library/Preferences/com.googlecode.iterm2.plist	never	Terminal	iTerm2 settings	macOS manages this file; a link or copy is not picked up reliably. In iTerm2, use Settings > General > Settings > "Load settings from a custom folder" and choose a folder in the store instead.	0	-
+Library/Preferences	never-whole	Other	app preferences	Managed by macOS while apps run; links and copies are not picked up reliably.	0	-
+# ---- AI agents
+.claude/CLAUDE.md	link	AI agents	Claude Code instructions	Your instructions for Claude Code; edited by hand.	0	-
+.claude/settings.json	copy	AI agents	Claude Code settings	Claude Code rewrites this file when you change a setting.	0	May hold API keys or tokens in env settings.
+.claude/agents	link	AI agents	Claude Code subagents	Edited by hand.	0	-
+.claude/commands	link	AI agents	Claude Code commands	Edited by hand.	0	-
+.claude/skills	link	AI agents	Claude Code skills	Edited by hand.	0	-
+.claude/output-styles	link	AI agents	Claude Code output styles	Edited by hand.	0	-
+.claude/.credentials.json	never	AI agents	Claude Code login	Holds your login token.	1	-
+.claude	never-whole	AI agents	Claude Code folder	Holds sessions, logs, caches and login state; track single items inside.	0	-
+.claude.json	never	AI agents	Claude Code state	Rewritten constantly with login state and project history.	1	-
+.codex/config.toml	copy	AI agents	Codex settings	Codex rewrites this file itself.	0	May hold API keys for MCP servers.
+.codex/AGENTS.md	link	AI agents	Codex instructions	Your instructions for Codex; edited by hand.	0	-
+.codex/rules	link	AI agents	Codex rules	Edited by hand.	0	-
+.codex/prompts	link	AI agents	Codex prompts	Edited by hand.	0	-
+.codex/skills	link	AI agents	Codex skills	Edited by hand.	0	-
+.codex/auth.json	never	AI agents	Codex login	Holds your login token.	1	-
+.codex	never-whole	AI agents	Codex folder	Holds sessions, logs and login state; track single items inside.	0	-
+.gemini/settings.json	copy	AI agents	Gemini CLI settings	Gemini CLI rewrites this file.	0	May hold API keys for MCP servers.
+.gemini/GEMINI.md	link	AI agents	Gemini CLI instructions	Edited by hand.	0	-
+.gemini/oauth_creds.json	never	AI agents	Gemini CLI login	Holds your login token.	1	-
+.gemini	never-whole	AI agents	Gemini CLI folder	Holds history and login state; track single items inside.	0	-
+.agents/skills	link	AI agents	agent skills	Skills shared by several coding agents; edited by hand.	0	-
+.config/opencode	link	AI agents	opencode settings	Edited by hand.	0	May hold API keys.
+.aider.conf.yml	link	AI agents	aider settings	Edited by hand.	0	-
+.continue/config.yaml	copy	AI agents	Continue settings	Continue rewrites this file from its settings screen.	1	Often holds API keys.
+.continue	never-whole	AI agents	Continue folder	Holds indexes and sessions; track single items inside.	0	-
+.config/github-copilot	never	AI agents	GitHub Copilot login	Holds your login token.	1	-
+.ollama	never	AI agents	Ollama models	Downloaded models, often many gigabytes.	0	-
+# ---- Cloud & DevOps
+.aws/config	link	Cloud & DevOps	AWS profiles	Profiles and regions, no secrets.	0	"aws configure" rewrites it; check now and then that it is still a symlink.
+.aws/credentials	never	Cloud & DevOps	AWS access keys	Holds access keys in plain text.	1	-
+.aws	never-whole	Cloud & DevOps	AWS folder	Holds access keys and login caches; track config only.	0	-
+.kube/config	copy	Cloud & DevOps	Kubernetes clusters	kubectl rewrites this file when you switch context or log in.	1	Holds cluster certificates or tokens.
+.kube	never-whole	Cloud & DevOps	Kubernetes folder	Caches and per-cluster state; track config only.	0	-
+.config/gcloud	never-whole	Cloud & DevOps	Google Cloud CLI	Login tokens and caches; sign in again with gcloud auth login.	1	-
+.docker/config.json	copy	Cloud & DevOps	Docker settings	Docker rewrites this file when you log in or change settings.	1	May hold registry passwords when no credential helper is set.
+.docker	never-whole	Cloud & DevOps	Docker folder	Holds sockets, contexts and caches; track config.json only.	0	-
+.terraformrc	link	Cloud & DevOps	Terraform settings	Edited by hand.	0	-
+.terraform.d	never	Cloud & DevOps	Terraform data	Plugin cache and login tokens.	1	-
+.config/k9s	link	Cloud & DevOps	k9s settings	Edited by hand.	0	-
+.colima	never	Cloud & DevOps	Colima machines	Virtual machines and sockets.	0	-
+.orbstack	never	Cloud & DevOps	OrbStack data	Virtual machines and sockets.	0	-
+.minikube	never	Cloud & DevOps	minikube data	Virtual machines and certificates.	1	-
+.lima	never	Cloud & DevOps	Lima machines	Virtual machines and sockets.	0	-
+.vagrant.d	never	Cloud & DevOps	Vagrant data	Boxes and plugins, often large.	0	-
+# ---- Languages & packages
+.npmrc	copy	Languages & packages	npm settings	npm config set rewrites this file.	1	Often holds a registry token (_authToken).
+.yarnrc	link	Languages & packages	Yarn settings	Edited by hand.	0	-
+.yarnrc.yml	link	Languages & packages	Yarn settings	Edited by hand.	0	May hold a registry token.
+Library/Preferences/pnpm/rc	copy	Languages & packages	pnpm settings	pnpm config set rewrites this file.	0	-
+.npm	never	Languages & packages	npm cache	A cache npm rebuilds by itself.	0	-
+.yarn	never	Languages & packages	Yarn cache	A cache Yarn rebuilds by itself.	0	-
+.nvm	never	Languages & packages	nvm and Node versions	Installed Node versions; reinstall nvm on a new Mac.	0	-
+.bun	never	Languages & packages	Bun	Installed tools and caches.	0	-
+.deno	never	Languages & packages	Deno	Installed tools and caches.	0	-
+.condarc	link	Languages & packages	conda settings	Edited by hand or with conda config.	0	-
+.conda	never	Languages & packages	conda data	Environments and caches.	0	-
+.config/pip/pip.conf	link	Languages & packages	pip settings	Edited by hand.	0	-
+.pip/pip.conf	link	Languages & packages	pip settings	Edited by hand.	0	-
+Library/Application Support/pip/pip.conf	link	Languages & packages	pip settings	Edited by hand.	0	-
+.pypirc	never	Languages & packages	PyPI upload login	Holds upload tokens.	1	-
+.pyenv	never	Languages & packages	pyenv and Python versions	Installed Python versions.	0	-
+.ipython/profile_default/ipython_config.py	link	Languages & packages	IPython settings	Edited by hand.	0	-
+.ipython/profile_default/startup	link	Languages & packages	IPython startup scripts	Edited by hand.	0	-
+.ipython	never-whole	Languages & packages	IPython folder	History database and caches; track the config file only.	0	-
+.jupyter	link	Languages & packages	Jupyter settings	Edited by hand.	0	-
+.config/uv	link	Languages & packages	uv settings	Edited by hand.	0	-
+.cargo/config.toml	link	Languages & packages	Cargo settings	Edited by hand.	0	-
+.cargo/config	link	Languages & packages	Cargo settings	Edited by hand.	0	-
+.cargo/credentials.toml	never	Languages & packages	crates.io login	Holds your upload token.	1	-
+.cargo/credentials	never	Languages & packages	crates.io login	Holds your upload token.	1	-
+.cargo	never-whole	Languages & packages	Cargo folder	Installed tools and the package cache; track the config file only.	0	-
+.rustup	never	Languages & packages	Rust toolchains	Installed toolchains; rustup installs them again.	0	-
+.gemrc	link	Languages & packages	RubyGems settings	Edited by hand.	0	-
+.gem	never	Languages & packages	Ruby gems	Installed gems.	0	-
+.rbenv	never	Languages & packages	rbenv and Ruby versions	Installed Ruby versions.	0	-
+.irbrc	link	Languages & packages	irb settings	Edited by hand.	0	-
+.pryrc	link	Languages & packages	pry settings	Edited by hand.	0	-
+.bundle/config	copy	Languages & packages	Bundler settings	bundle config rewrites this file.	1	May hold gem server passwords.
+.bundle	never-whole	Languages & packages	Bundler folder	Caches; track config only.	0	-
+.tool-versions	link	Languages & packages	asdf tool versions	Edited by hand.	0	-
+.asdf	never	Languages & packages	asdf installs	Installed tools.	0	-
+.config/mise	link	Languages & packages	mise settings	Edited by hand.	0	-
+.local/share/mise	never	Languages & packages	mise installs	Installed tools.	0	-
+Library/Application Support/go/env	copy	Languages & packages	Go settings	go env -w rewrites this file.	0	-
+go	never	Languages & packages	Go workspace	Downloaded modules and built tools.	0	-
+.m2/settings.xml	copy	Languages & packages	Maven settings	Tools rewrite this file.	1	May hold repository passwords.
+.m2	never-whole	Languages & packages	Maven folder	The package cache; track settings.xml only.	0	-
+.gradle/gradle.properties	copy	Languages & packages	Gradle settings	Tools rewrite this file.	1	May hold repository passwords or signing keys.
+.gradle	never-whole	Languages & packages	Gradle folder	Caches and daemons; track gradle.properties only.	0	-
+.Rprofile	link	Languages & packages	R startup file	Edited by hand.	0	-
+.psqlrc	link	Languages & packages	psql settings	Edited by hand.	0	-
+.pgpass	never	Languages & packages	PostgreSQL passwords	Holds passwords in plain text.	1	-
+.my.cnf	never	Languages & packages	MySQL settings	Usually holds a password.	1	-
+.curlrc	link	Languages & packages	curl settings	Edited by hand.	0	-
+.wgetrc	link	Languages & packages	wget settings	Edited by hand.	0	-
+.ripgreprc	link	Languages & packages	ripgrep settings	Edited by hand.	0	-
+.config/bat	link	Languages & packages	bat settings	Edited by hand.	0	-
+.cocoapods	never	Languages & packages	CocoaPods data	Spec repositories, very large.	0	-
+.swiftpm	never	Languages & packages	Swift package data	Caches and collections.	0	-
+.android	never	Languages & packages	Android data	Emulators and keys.	1	-
+.dotnet	never	Languages & packages	.NET tools	Installed tools.	0	-
+# ---- SSH & security
+.ssh/config	link	SSH & security	SSH settings	Hosts and options, no keys; edited by hand.	0	-
+.ssh/config.d	link	SSH & security	SSH settings folder	Edited by hand.	0	-
+.ssh/*.pub	link	SSH & security	SSH public key	A public key is safe to share.	0	-
+.ssh/id_*	never	SSH & security	SSH private key	A private key must never leave this Mac; make a new one on each Mac.	1	-
+.ssh/*.pem	never	SSH & security	private key	A private key must never leave this Mac.	1	-
+.ssh/*.key	never	SSH & security	private key	A private key must never leave this Mac.	1	-
+.ssh/known_hosts*	never	SSH & security	SSH known hosts	ssh rewrites it all the time, and it differs per Mac.	0	-
+.ssh/authorized_keys	never	SSH & security	SSH authorized keys	Decides who may log in to this Mac.	1	-
+.ssh/agent*	never	SSH & security	SSH agent socket	A socket for the running agent.	0	-
+.ssh/*.sock	never	SSH & security	SSH socket	A socket for a running connection.	0	-
+.ssh	never-whole	SSH & security	SSH folder	Holds private keys and sockets; track config only.	1	-
+.gnupg	never	SSH & security	GnuPG keys	Holds private keys and a running agent's sockets.	1	-
+.password-store	never	SSH & security	pass password store	Encrypted passwords with their own sync (git).	1	-
+.config/op	never	SSH & security	1Password CLI	Login state for the 1Password CLI.	1	-
+.op	never	SSH & security	1Password CLI	Login state for the 1Password CLI.	1	-
+Library/Keychains	never	SSH & security	keychains	macOS keychains; iCloud Keychain already syncs passwords.	1	-
+.netrc	never	SSH & security	netrc logins	Holds passwords in plain text.	1	-
+.authinfo*	never	SSH & security	authinfo logins	Holds passwords.	1	-
+.Xauthority	never	SSH & security	X11 login cookie	Per-session secret.	1	-
+# ---- Scripts
+scripts	link	Scripts	your scripts	Scripts you wrote; edited by hand.	0	-
+bin	link	Scripts	your scripts	Scripts you wrote; edited by hand.	0	Programs that install themselves into ~/bin would sync too.
+.local/bin	skip	Scripts	installed launchers	Programs put their own launchers here; they would not work on another Mac.	0	-
+.local	never-whole	Other	program data	Data and state of many programs; track single items inside.	0	-
+.config	never-whole	Other	config folder	Holds the settings of many programs; pick the folders inside one by one.	0	-
+# ---- Other
+.cache	never	Other	caches	Caches programs rebuild by themselves.	0	-
+.Trash	never	Other	Trash	The Trash.	0	-
+.DS_Store	never	Other	Finder data	Finder's per-folder data.	0	-
+.CFUserTextEncoding	never	Other	text encoding setting	Managed by macOS.	0	-
+.localized	never	Other	Finder name marker	Managed by macOS.	0	-
+Library	never-whole	Other	Library	App data for this Mac; only single settings files inside are worth keeping.	0	-
+Documents	never-whole	Other	Documents	Your documents; iCloud syncs them already when Desktop & Documents is on.	0	-
+Desktop	never-whole	Other	Desktop	Not config.	0	-
+Downloads	never-whole	Other	Downloads	Not config.	0	-
+Pictures	never-whole	Other	Pictures	Not config.	0	-
+Movies	never-whole	Other	Movies	Not config.	0	-
+Music	never-whole	Other	Music	Not config.	0	-
+Applications	never-whole	Other	Applications	Apps, not config.	0	-
